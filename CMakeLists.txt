@@ -23,3 +23,13 @@ add_executable(record_page_test tests/record_page_test.cc)
 target_link_libraries(record_page_test PRIVATE vl_storage)
 
 add_test(NAME record_page_test COMMAND record_page_test)
+
+add_executable(disk_manager_test tests/disk_manager_test.cc)
+target_link_libraries(disk_manager_test PRIVATE vl_storage)
+
+add_test(NAME disk_manager_test COMMAND disk_manager_test)
+
+add_executable(buffer_pool_test tests/buffer_pool_test.cc)
+target_link_libraries(buffer_pool_test PRIVATE vl_storage)
+
+add_test(NAME buffer_pool_test COMMAND buffer_pool_test)
