@@ -47,10 +47,11 @@ class BufferPool {
    *                     PageID allocation. DiskManager must outlive BufferPool.
    * @throws std::runtime_error if pool_size cannot be represented by FrameID.
    */
-  BufferPool(size_t pool_size, DiskManager& disk_manager);
+  // Owners that explicitly manage persistence may disable destructor flushing.
+  BufferPool(size_t pool_size, DiskManager& disk_manager, bool flush_on_destroy = true);
 
   /**
-   * Best-effort flush; never throws. Call FlushAllPages explicitly to observe errors.
+   * Best-effort flush when enabled; never throws. Use FlushAllPages to observe errors.
    */
   ~BufferPool() noexcept;
   BufferPool(const BufferPool&) = delete;
@@ -142,6 +143,7 @@ class BufferPool {
   bool UnpinPage(PageID page_id, bool dirty);
 
  private:
+  bool flush_on_destroy_;
   size_t pool_size_;
 
   // Mapping of PageIDs to indexes of pool array

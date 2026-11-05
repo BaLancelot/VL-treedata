@@ -141,6 +141,80 @@ void TestOverflow(const std::filesystem::path& path) {
   }
 }
 
+void TestCacheIntegration(const std::filesystem::path& path) {
+  using Op = DiskManager::IOOperation;
+  std::vector<Op> operations;
+  PageID first_id, second_id;
+  {
+    Database db(path, Database::Mode::Create,
+                [&](Op op) { operations.push_back(op); }, 1);
+    auto first = db.AllocatePage();
+    first_id = first.GetPageID();
+    Require(first.GetPinCount() == 0 && !first.IsDirty(), "Allocation exposed cache state");
+    operations.clear();
+    first.GetData()[20] = std::byte{42};
+    Require(db.ReadPage(first_id).GetData()[20] == std::byte{0},
+            "Detached edits changed the cache without WritePage");
+    db.WritePage(first);
+    for (int i = 0; i < 10; ++i) {
+      auto copy = db.ReadPage(first_id);
+      Require(copy.GetData()[20] == std::byte{42}, "Cache did not return latest write");
+      Require(copy.GetPinCount() == 0 && !copy.IsDirty(), "Read exposed cache state");
+    }
+    Require(operations.empty(), "Cache hit or buffered write performed disk I/O");
+    auto second = db.AllocatePage(); // One frame forces dirty eviction.
+    second_id = second.GetPageID();
+    second.GetData()[20] = std::byte{73};
+    db.WritePage(second);
+    Require(db.ReadPage(first_id).GetData()[20] == std::byte{42},
+            "Dirty eviction lost first page");
+    // Write a detached, nonresident page; ensure later reads see it.
+    second.GetData()[20] = std::byte{74};
+    db.WritePage(second);
+    Require(db.ReadPage(second_id).GetData()[20] == std::byte{74},
+            "Nonresident write was lost");
+    db.SetRecordFreeSpace(second_id, 100);
+    operations.clear();
+    db.Checkpoint();
+    Require(operations == std::vector<Op>{Op::Write, Op::Flush, Op::Write,
+                                         Op::Flush, Op::Write, Op::Flush},
+            "Checkpoint did not flush data before overflow and header metadata");
+    // Delete dirty data without writing it back, then reuse its ID cleanly.
+    second.GetData()[20] = std::byte{99};
+    db.WritePage(second);
+    operations.clear();
+    db.DeletePage(second_id);
+    Require(operations.empty(), "Deletion flushed discarded dirty page");
+    Require(db.GetFitPageID(1) == INVALID_PAGE_ID, "Deletion retained free-space entry");
+    Reject([&] { db.ReadPage(second_id); }, "Deleted cache page remained readable");
+    auto reused = db.AllocatePage();
+    Require(reused.GetPageID() == second_id && reused.GetData()[20] == std::byte{0},
+            "Reused cache frame retained deleted bytes");
+    reused.GetData()[20] = std::byte{85};
+    db.WritePage(reused);
+    // Repeat eviction to detect pins accidentally held by Database.
+    for (int i = 0; i < 20; ++i) {
+      Require(db.ReadPage(first_id).GetData()[20] == std::byte{42}, "First reload failed");
+      Require(db.ReadPage(second_id).GetData()[20] == std::byte{85}, "Second reload failed");
+    }
+    reused.GetData()[20] = std::byte{86};
+    db.WritePage(reused); // Destructor must checkpoint this final dirty value.
+  }
+  {
+    Database db(path, Database::Mode::Open, {}, 1);
+    Require(db.ReadPage(first_id).GetData()[20] == std::byte{42}, "First page not persisted");
+    Require(db.ReadPage(second_id).GetData()[20] == std::byte{86}, "Destructor lost dirty page");
+    db.DeletePage(first_id); // Nonresident deletion after reading second.
+    db.Close();
+  }
+  {
+    Database db(path, Database::Mode::Open, {}, 1);
+    Reject([&] { db.ReadPage(first_id); }, "Nonresident deletion not persisted");
+    Require(db.AllocatePage().GetPageID() == first_id, "Deleted ID not restored");
+    db.Close();
+  }
+}
+
 void CorruptByte(const std::filesystem::path& path, size_t offset, char value) {
   std::fstream stream(path, std::ios::in | std::ios::out | std::ios::binary);
   stream.seekp(offset);
@@ -197,6 +271,10 @@ int main() {
   try {
     TemporaryDirectory directory;
     TestLifecycle(directory.path / "lifecycle.db");
+    TestCacheIntegration(directory.path / "cache.db");
+    Reject([&] { Database db(directory.path / "bad-pool", Database::Mode::Create, {}, 0); },
+           "Zero frame pool accepted");
+    Require(!std::filesystem::exists(directory.path / "bad-pool"), "Bad pool created a file");
     TestOverflow(directory.path / "overflow.db");
     TestInvalidFiles(directory.path);
   } catch (const std::exception& error) {

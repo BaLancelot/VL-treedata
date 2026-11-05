@@ -23,9 +23,7 @@ struct RecordSlot {
 // according to offsets described in slot records.
 // 
 //
-// @TODO: Create a RecordManager class responsible for finding page with
-// enough free space for a record. This way, before deciding to allocate new
-// page, there is an opportunity to use existing free space.
+// Database coordinates RecordManager updates for record-level operations.
 class RecordPage {
  public:
   explicit RecordPage(Page& page) : page_(page) {};
@@ -33,6 +31,9 @@ class RecordPage {
   // Potentially for future record manager to set metadata of newly created
   // record page to initial values
   void Initialize();
+
+  // Reject malformed layouts before interpreting persisted record bytes.
+  void Validate() const;
 
   uint16_t GetSlotCount() const;  // represents total number of ever used slots
 

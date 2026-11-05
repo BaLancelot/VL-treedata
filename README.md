@@ -36,20 +36,78 @@ APIs, supported on macOS and Linux.
 ```
 
 `Create` refuses to overwrite an existing path. `Open` requires an existing,
-valid database. `Checkpoint` saves metadata and flushes the file stream;
+valid database. `Checkpoint` flushes cached data before saving metadata;
 `Close` checkpoints and releases the file. Call `Close` explicitly to receive
 save errors. The destructor attempts a save but cannot report errors.
 
-This first database layer uses DiskManager directly. It returns page values,
-so modifications must be saved using `WritePage`. BufferPool is tested
-separately and is not yet owned by Database. Only one owner may access a file
-at a time; concurrent opens are unsupported and are not locked out.
+Database owns a BufferPool for all user-page operations. It returns detached
+page values, so modifications must be copied back using `WritePage`. That call
+updates the cache and marks the page dirty; eviction, checkpoint, or close
+writes it to disk. A successful `WritePage` is not a persistence guarantee.
+Database pins pages only during its own calls; callers do not manage pins.
+Returned values contain no cache pin or dirty state. As before, stale copies
+can overwrite newer edits, and page IDs must not be used after deletion/reuse.
+
+The default pool has 64 frames (256 KiB of page bytes, plus bookkeeping).
+Pass a fourth constructor argument to choose a capacity, for example
+`Database db("example.db", Database::Mode::Open, {}, 1)` for one frame. The third
+argument remains the optional I/O hook. Valid capacities are 1 through 65535.
+
+Page 0 and metadata overflow pages bypass the cache and remain inaccessible
+through user-page operations. Checkpoint writes dirty user pages and flushes
+the stream, then writes overflow metadata and flushes, then writes the header
+and flushes again. The file format remains version 1. Database releases the
+pool before DiskManager, and its pool never independently flushes on destruction;
+Database controls saving and failure handling. Standalone BufferPool retains
+its default best-effort destructor flush.
+
+Only one owner may access a file at a time; concurrent opens are unsupported
+and are not locked out.
 
 `SetRootPageID` saves the tree root for the future index implementation.
 `SetRecordFreeSpace` and `GetFitPageID` maintain the record-page free-space
-directory. Callers must update that directory after editing record pages.
+directory. Record APIs update it automatically; raw page callers must update
+it after editing record pages.
 Deleting a page removes its free-space entry. The current root cannot be
 deleted until its root reference is changed or cleared.
+
+## Record operations
+
+```cpp
+Database db("records.db", Database::Mode::Create);
+RecordID id = db.InsertRecord({std::byte{1}, std::byte{2}});
+auto bytes = db.ReadRecord(id);
+db.UpdateRecord(id, {std::byte{3}, std::byte{4}, std::byte{5}});
+db.DeleteRecord(id);
+db.Close();
+```
+
+Records are nonempty byte vectors, up to 4085 bytes on a new page (4096 minus
+7 header bytes and one 4-byte slot). Insert chooses a registered page with
+enough space or initializes a new record page. Insert, update, and delete
+refresh the page's maximum insertable record size automatically. Empty record
+pages remain allocated so their slots can be reused. These APIs use the buffer
+pool and have the same checkpoint/close persistence rules as page operations.
+
+RecordID is a `(page_id, slot)` pair. Compaction and successful resizing preserve
+live record IDs. Updates never move a record to another page: if it cannot grow
+in place, the call throws and leaves page bytes and its directory entry unchanged.
+Empty records and invalid/deleted slots are rejected; deleting an already deleted
+record throws. Once a slot or page is reused, an old ID may refer to a different
+record. There are no generation counters; discard IDs after deletion.
+
+Record APIs validate page type, directory bounds, live counts, and packed record
+ranges before using stored slot offsets. Direct RecordPage users must call
+`Validate()` before accessing untrusted bytes. This is structural validation,
+not a checksum or recovery mechanism.
+
+Raw page APIs remain available and can bypass record invariants. Callers mixing
+raw edits with record operations must save valid record layouts and keep their
+free-space entries current. Insert rechecks a selected page and corrects an
+overestimated entry, but it does not scan for missing or underestimated entries.
+If publishing a changed record page or directory fails, Database stops further
+work and does not checkpoint potentially inconsistent state. This is not a
+transaction or rollback guarantee.
 
 ## Metadata format, version 1
 
@@ -105,7 +163,7 @@ This preserves allocator bookkeeping if that write reports an error; success
 still means stream acceptance, not durable storage. BufferPool now uses this
 same allocation path, adding an initial zero-page write. Frame replacement keeps
 the old frame and its eviction eligibility until required I/O succeeds.
-BufferPool destruction makes a best-effort flush only while the disk is healthy;
+Standalone BufferPool destruction makes a best-effort flush only while the disk is healthy;
 call `FlushAllPages()` explicitly to observe errors. Existing pins may still be
 released with `UnpinPage()` after failure, but new pool work is rejected.
 

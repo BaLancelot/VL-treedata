@@ -2,8 +2,8 @@
 
 #include <stdexcept>
 
-BufferPool::BufferPool(size_t pool_size, DiskManager& disk_manager)
-  : pool_size_(pool_size), disk_manager_(disk_manager), lru_(pool_size) {
+BufferPool::BufferPool(size_t pool_size, DiskManager& disk_manager, bool flush_on_destroy)
+  : flush_on_destroy_(flush_on_destroy), pool_size_(pool_size), disk_manager_(disk_manager), lru_(pool_size) {
 
   if (pool_size_ < 1 || pool_size_ > UINT16_MAX) {
     throw std::runtime_error("Invalid pool size.");
@@ -18,7 +18,7 @@ BufferPool::BufferPool(size_t pool_size, DiskManager& disk_manager)
 
 BufferPool::~BufferPool() noexcept {
   try {
-    if (!disk_manager_.HasFailed()) FlushAllPages();
+    if (flush_on_destroy_ && !disk_manager_.HasFailed()) FlushAllPages();
   } catch (...) {
     // Explicit flushing is required to observe errors.
   }

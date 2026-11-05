@@ -1,8 +1,9 @@
 #ifndef DATABASE_H_
 #define DATABASE_H_
 
-#include "../storage/disk_manager.h"
+#include "../storage/buffer_pool.h"
 #include "../record/record_manager.h"
+#include "../record/record.h"
 
 #include <memory>
 
@@ -13,15 +14,23 @@
 class Database {
  public:
   enum class Mode { Create, Open };
-  Database(const std::filesystem::path& path, Mode mode, DiskManager::IOHook hook = {});
+  Database(const std::filesystem::path& path, Mode mode, DiskManager::IOHook hook = {},
+           size_t pool_size = 64);
   ~Database();
   Database(const Database&) = delete;
   Database& operator=(const Database&) = delete;
 
+  // Detached page values: WritePage copies edits into the cache.
   Page AllocatePage();
   Page ReadPage(PageID id);
   void WritePage(const Page& page);
   void DeletePage(PageID id);
+
+  // Nonempty byte records; mutations update the free-space directory.
+  RecordID InsertRecord(const std::vector<std::byte>& bytes);
+  std::vector<std::byte> ReadRecord(RecordID id);
+  void DeleteRecord(RecordID id); // Rejects a missing/deleted slot.
+  void UpdateRecord(RecordID id, const std::vector<std::byte>& bytes);
 
   PageID GetRootPageID() const;
   void SetRootPageID(PageID id);
@@ -36,10 +45,16 @@ class Database {
  private:
   void RequireOpen() const;
   void RequireUserPage(PageID id) const;
+  Page ReadRecordPage(PageID id);
+  void SaveRecordPage(Page& page);
+  void Unpin(PageID id, bool dirty);
+  void ReleaseStorage() noexcept;
   void LoadMetadata(const std::filesystem::path& path);
 
   bool failed_ = false;
   std::unique_ptr<DiskManager> disk_;
+  // Declared after disk so automatic destruction also respects its lifetime.
+  std::unique_ptr<BufferPool> pool_;
   RecordManager records_;
   PageID root_ = INVALID_PAGE_ID;
   std::vector<PageID> metadata_pages_;

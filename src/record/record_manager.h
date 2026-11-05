@@ -11,14 +11,8 @@
 // Caller is responsible to update the maximum record fit size of returned by
 // RecordManager PageID whenever they edit corresponding page.
 
-// Issue: this is in-memory structure. After database process restarts,
-// current mapping will be lost, therefore new database run will forget all
-// existing pages' maximum size info.
-//
-// Potential solution: dedicate space for the RecordManager data in METADATA
-// type page, and write to it on program's exit, read from it on start.
-// Issue #2: in later stages such as crash recovery efforts, this idea won't
-// work, since there won't be a write to metadata page if crash happens.
+// Database persists this directory at checkpoint and restores it on open.
+// Raw page callers remain responsible for keeping entries current.
 class RecordManager {
  public:
 

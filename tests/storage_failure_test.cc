@@ -151,8 +151,9 @@ void TestDatabasePageFailure(const std::filesystem::path& path, Operation operat
   Fault fault;
   int calls;
   {
-    Database db(path, Database::Mode::Create, [&](Operation op) { fault(op); });
+    Database db(path, Database::Mode::Create, [&](Operation op) { fault(op); }, 1);
     auto id = db.AllocatePage().GetPageID();
+    db.AllocatePage(); // Evict id so the injected read reaches disk.
     db.Checkpoint();
     fault.operation = operation;
     fault.remaining = 1;
@@ -204,6 +205,34 @@ void TestDatabaseFailure(const std::filesystem::path& path, Operation operation,
   Require(fault.calls == calls_after_failure, "Failed database retried checkpoint");
 }
 
+void TestDatabaseDirtyFailure(const std::filesystem::path& path, bool eviction) {
+  Fault fault;
+  int calls;
+  {
+    Database db(path, Database::Mode::Create, [&](Operation op) { fault(op); }, 1);
+    auto page = db.AllocatePage();
+    db.SetRecordFreeSpace(page.GetPageID(), 100);
+    db.Checkpoint();
+    page.GetData()[20] = std::byte{42};
+    db.WritePage(page);
+    fault.remaining = 1;
+    if (eviction) Reject([&] { db.AllocatePage(); });
+    else Reject([&] { db.Checkpoint(); });
+    calls = fault.calls;
+    Reject([&] { db.ReadPage(page.GetPageID()); });
+    Reject([&] { db.Close(); });
+    db.Close();
+  }
+  Require(fault.calls == calls, "Dirty write failure retried I/O during close");
+  // The hook failed before the data write: metadata must not have been published.
+  Database reopened(path, Database::Mode::Open, {}, 1);
+  Require(reopened.ReadPage(1).GetData()[20] == std::byte{0},
+          "Failed dirty flush was retried");
+  Require(reopened.AllocatePage().GetPageID() == 3,
+          "Failed eviction published allocator changes");
+  reopened.Close();
+}
+
 void TestCreationFailure(const std::filesystem::path& path) {
   Fault fault;
   fault.remaining = 1;
@@ -242,8 +271,10 @@ int main() {
     TestDestructorFailure(dir.path / "destructor");
     TestDatabaseFailure(dir.path / "overflow", Operation::Write, 1, false);
     TestDatabaseFailure(dir.path / "header", Operation::Write, 2, false);
-    TestDatabaseFailure(dir.path / "flush", Operation::Flush, 1, false);
-    TestDatabaseFailure(dir.path / "close", Operation::Flush, 2, true);
+    TestDatabaseFailure(dir.path / "flush", Operation::Flush, 2, false);
+    TestDatabaseFailure(dir.path / "close", Operation::Flush, 3, true);
+    TestDatabaseDirtyFailure(dir.path / "dirty-checkpoint", false);
+    TestDatabaseDirtyFailure(dir.path / "dirty-eviction", true);
     TestCreationFailure(dir.path / "create");
     TestRealShortRead(dir.path / "short");
   } catch (const std::exception& error) {

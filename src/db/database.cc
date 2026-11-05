@@ -1,4 +1,5 @@
 #include "database.h"
+#include "../record/record_page.h"
 
 #include <algorithm>
 #include <cstring>
@@ -41,7 +42,9 @@ void Check(bool valid, const char* message) {
 }
 }  // namespace
 
-Database::Database(const std::filesystem::path& path, Mode mode, DiskManager::IOHook hook) {
+Database::Database(const std::filesystem::path& path, Mode mode, DiskManager::IOHook hook,
+                   size_t pool_size) {
+  Check(pool_size >= 1 && pool_size <= UINT16_MAX, "Invalid buffer pool size");
   if (mode == Mode::Create) {
     // Exclusive creation must never truncate an existing database.
     int descriptor = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
@@ -50,9 +53,10 @@ Database::Database(const std::filesystem::path& path, Mode mode, DiskManager::IO
     try {
       disk_ = std::make_unique<DiskManager>(path, std::move(hook));
       disk_->RestoreMetadataState({}, 1);
+      pool_ = std::make_unique<BufferPool>(pool_size, *disk_, false);
       Checkpoint();
     } catch (...) {
-      disk_.reset();
+      ReleaseStorage();
       std::error_code ignored;
       std::filesystem::remove(path, ignored);
       throw;
@@ -60,6 +64,7 @@ Database::Database(const std::filesystem::path& path, Mode mode, DiskManager::IO
   } else {
     disk_ = std::make_unique<DiskManager>(path, std::move(hook));
     LoadMetadata(path);
+    pool_ = std::make_unique<BufferPool>(pool_size, *disk_, false);
   }
 }
 
@@ -93,23 +98,38 @@ Page Database::AllocatePage() {
   Check(!disk_->GetReusablePageIDs().empty() ||
             disk_->GetNextPageID() < INVALID_PAGE_ID - 1,
         "Page ID space exhausted");
-  return disk_->AllocatePage();
+  PageID id;
+  Page* resident = pool_->NewPage(&id);
+  Check(resident != nullptr, "No available buffer frame");
+  Page result(id);
+  std::memcpy(result.GetData(), resident->GetData(), PAGE_SIZE);
+  Unpin(id, false);
+  return result;
 }
 
 Page Database::ReadPage(PageID id) {
   RequireUserPage(id);
-  return disk_->ReadPage(id);
+  Page* resident = pool_->FetchPage(id);
+  Check(resident != nullptr, "No available buffer frame");
+  Page result(id);
+  std::memcpy(result.GetData(), resident->GetData(), PAGE_SIZE);
+  Unpin(id, false);
+  return result;
 }
 
 void Database::WritePage(const Page& page) {
   RequireUserPage(page.GetPageID());
-  disk_->WritePage(page);
+  Page* resident = pool_->FetchPage(page.GetPageID());
+  Check(resident != nullptr, "No available buffer frame");
+  // Copy only bytes: caller values must never overwrite cache pin/dirty state.
+  std::memcpy(resident->GetData(), page.GetData(), PAGE_SIZE);
+  Unpin(page.GetPageID(), true);
 }
 
 void Database::DeletePage(PageID id) {
   RequireUserPage(id);
   Check(id != root_, "Cannot delete the current tree root");
-  disk_->DeletePage(id);
+  Check(pool_->DeletePage(id), "Cannot delete a pinned page");
   if (records_.GetMetadataState().count(id)) records_.DeletePageFreeSpaceInfo(id);
 }
 
@@ -138,6 +158,9 @@ PageID Database::GetFitPageID(size_t bytes) const {
 void Database::Checkpoint() {
   RequireOpen();
   try {
+    // Metadata never enters the cache. Publish it only after cached data flushes.
+    pool_->FlushAllPages();
+    disk_->Flush();
     const auto& records = records_.GetMetadataState();
     Check(records.size() <= UINT32_MAX && disk_->GetReusablePageIDs().size() <= UINT32_MAX,
           "Metadata count exceeds file format limits");
@@ -241,14 +264,110 @@ void Database::LoadMetadata(const std::filesystem::path& path) {
 void Database::Close() {
   if (!disk_) return;
   if (failed_ || disk_->HasFailed()) {
-    disk_.reset();
+    ReleaseStorage();
     throw std::runtime_error("Database closed after failure; changes were not checkpointed");
   }
   try {
     Checkpoint();
   } catch (...) {
-    disk_.reset();
+    ReleaseStorage();
     throw;
   }
+  ReleaseStorage();
+}
+
+void Database::Unpin(PageID id, bool dirty) {
+  try {
+    Check(pool_->UnpinPage(id, dirty), "Cannot release internal page pin");
+  } catch (...) {
+    // LRU insertion can allocate. Do not continue with an unreleased pin.
+    failed_ = true;
+    throw;
+  }
+}
+
+void Database::ReleaseStorage() noexcept {
+  // Database owns persistence; this pool never flushes during destruction.
+  pool_.reset();
   disk_.reset();
+}
+
+namespace {
+void ValidateRecordSize(const std::vector<std::byte>& bytes) {
+  Page empty;
+  RecordPage records(empty);
+  records.Initialize();
+  Check(!bytes.empty() && bytes.size() <= records.GetMaximumRecordSizeFit(),
+        "Record must be nonempty and fit in one page");
+}
+} // namespace
+
+Page Database::ReadRecordPage(PageID id) {
+  Page page = ReadPage(id);
+  RecordPage(page).Validate();
+  return page;
+}
+
+void Database::SaveRecordPage(Page& page) {
+  const auto fit = RecordPage(page).GetMaximumRecordSizeFit();
+  try {
+    WritePage(page);
+    records_.SetPageFreeSpaceInfo(page.GetPageID(), fit);
+  } catch (...) {
+    // A cache write may have succeeded before directory allocation failed.
+    // Do not checkpoint potentially inconsistent page/directory state.
+    failed_ = true;
+    throw;
+  }
+}
+
+RecordID Database::InsertRecord(const std::vector<std::byte>& bytes) {
+  RequireOpen();
+  ValidateRecordSize(bytes); // Reject before allocating or changing any page.
+  PageID id;
+  while ((id = records_.GetFitPageID(bytes.size())) != INVALID_PAGE_ID) {
+    Page page = ReadRecordPage(id);
+    RecordPage records(page);
+    if (!records.CanFit(bytes.size())) {
+      // Raw page callers may have supplied an overestimate. Refresh and retry.
+      records_.SetPageFreeSpaceInfo(id, records.GetMaximumRecordSizeFit());
+      continue;
+    }
+    const auto slot = records.Insert(bytes);
+    SaveRecordPage(page);
+    return {id, slot};
+  }
+  Page page = AllocatePage();
+  try {
+    RecordPage records(page);
+    records.Initialize();
+    const auto slot = records.Insert(bytes);
+    SaveRecordPage(page);
+    return {page.GetPageID(), slot};
+  } catch (...) {
+    failed_ = true; // A new ID was already consumed; do not save partial work.
+    throw;
+  }
+}
+
+std::vector<std::byte> Database::ReadRecord(RecordID id) {
+  Page page = ReadRecordPage(id.page_id);
+  return RecordPage(page).GetRecordData(id.slot);
+}
+
+void Database::DeleteRecord(RecordID id) {
+  Page page = ReadRecordPage(id.page_id);
+  RecordPage records(page);
+  records.GetRecordData(id.slot); // Enforce live-slot semantics for deletion.
+  records.Delete(id.slot);
+  SaveRecordPage(page); // Keep empty pages registered for future slot reuse.
+}
+
+void Database::UpdateRecord(RecordID id, const std::vector<std::byte>& bytes) {
+  RequireOpen();
+  ValidateRecordSize(bytes);
+  Page page = ReadRecordPage(id.page_id);
+  RecordPage records(page);
+  records.Update(id.slot, bytes); // Work on a detached copy; rejection changes nothing.
+  SaveRecordPage(page);
 }

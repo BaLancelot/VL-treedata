@@ -1,5 +1,7 @@
 #include "../record/record_page.h"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -333,4 +335,39 @@ void RecordPage::SetSameSizeRecordData(uint16_t slot_index,
   uint16_t existing_offset = GetSlotOffset(slot_index);
 
   std::memcpy(page_.GetData() + existing_offset, data.data(), data.size());
+}
+void RecordPage::Validate() const {
+  const size_t count = GetSlotCount();
+  const size_t end = GetFreeSpaceEnd();
+  const size_t directory_end = HEADER_SIZE + count * SLOT_SIZE;
+  if (page_.GetPageType() != PageType::RECORD || directory_end > PAGE_SIZE ||
+      end < directory_end || end > PAGE_SIZE) {
+    throw std::runtime_error("Malformed record page header.");
+  }
+  std::array<RecordSlot, (PAGE_SIZE - HEADER_SIZE) / SLOT_SIZE> live{};
+  size_t live_count = 0;
+  for (size_t i = 0; i < count; ++i) {
+    auto slot = GetSlot(static_cast<uint16_t>(i));
+    if (slot.data_size == 0) continue;
+    if (slot.data_offset < end ||
+        static_cast<size_t>(slot.data_offset) + slot.data_size > PAGE_SIZE) {
+      throw std::runtime_error("Malformed record slot.");
+    }
+    live[live_count++] = slot;
+  }
+  if (live_count != GetLiveRecordCount()) {
+    throw std::runtime_error("Invalid live record count.");
+  }
+  std::sort(live.begin(), live.begin() + live_count,
+            [](const RecordSlot& a, const RecordSlot& b) {
+              return a.data_offset < b.data_offset;
+            });
+  size_t position = end;
+  for (size_t i = 0; i < live_count; ++i) {
+    if (live[i].data_offset != position) {
+      throw std::runtime_error("Record data overlaps or contains gaps.");
+    }
+    position += live[i].data_size;
+  }
+  if (position != PAGE_SIZE) throw std::runtime_error("Incomplete record data region.");
 }
