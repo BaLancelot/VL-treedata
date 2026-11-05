@@ -119,7 +119,12 @@ class DiskManager {
    * 
    * @return PageID for a new page to be created.
    */
-  PageID AllocatePageID();
+  // Pass reuse_deleted=false for metadata pages that must not consume the
+  // user-page free list.
+  PageID AllocatePageID(bool reuse_deleted = true);
+
+  // Flush the C++ stream and report errors (not an fsync durability guarantee).
+  void Flush();
 
  private:
   PageID next_page_id_ = INVALID_PAGE_ID;

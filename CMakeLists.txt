@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(vl_storage
+    src/db/database.cc
     src/storage/disk_manager.cc
     src/storage/buffer_pool.cc
     src/storage/lru_replacer.cc
@@ -33,3 +34,7 @@ add_executable(buffer_pool_test tests/buffer_pool_test.cc)
 target_link_libraries(buffer_pool_test PRIVATE vl_storage)
 
 add_test(NAME buffer_pool_test COMMAND buffer_pool_test)
+
+add_executable(database_test tests/database_test.cc)
+target_link_libraries(database_test PRIVATE vl_storage)
+add_test(NAME database_test COMMAND database_test)

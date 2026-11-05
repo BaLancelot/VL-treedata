@@ -108,14 +108,17 @@ void DiskManager::DeletePage(PageID page_id) {
 }
 
 
-PageID DiskManager::AllocatePageID() {
+PageID DiskManager::AllocatePageID(bool reuse_deleted) {
   if (!metadata_initialized_) {
     throw std::runtime_error(
         "AllocatePageID is not allowed until DiskManager is properly initialized.");
   }
   PageID result;
 
-  if (reusable_page_ids_.empty()) {
+  if (!reuse_deleted || reusable_page_ids_.empty()) {
+    if (next_page_id_ == INVALID_PAGE_ID) {
+      throw std::runtime_error("Page ID space exhausted.");
+    }
     result = next_page_id_;
     next_page_id_++;
 
@@ -126,4 +129,11 @@ PageID DiskManager::AllocatePageID() {
   reusable_page_ids_.pop_back();
 
   return result;
+}
+
+void DiskManager::Flush() {
+  db_file_.flush();
+  if (!db_file_) {
+    throw std::runtime_error("Failed to flush database file.");
+  }
 }
