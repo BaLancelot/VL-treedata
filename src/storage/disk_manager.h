@@ -6,6 +6,7 @@
 #include <fstream>
 #include <filesystem>
 #include <vector>
+#include <functional>
 
  /**
  * DiskManager owns the database file stream and provides fixed-page disk I/O
@@ -40,7 +41,14 @@ class DiskManager {
    * @param file path to the database file.
    * @throws std::runtime_error if the file cannot be opened.
    */
-  explicit DiskManager(std::filesystem::path file);
+  enum class IOOperation { Read, Write, Flush };
+  // Optional pre-I/O hook for deterministic fault injection. A throwing hook
+  // has the same terminal effect as a real I/O error.
+  using IOHook = std::function<void(IOOperation)>;
+  explicit DiskManager(std::filesystem::path file, IOHook hook = {});
+  bool HasFailed() const noexcept { return failed_; }
+  void RequireHealthy() const;
+  Page AllocatePage();  // Initialize bytes before committing allocator state.
 
   /**
    * Restores PageID allocator metadata state previously loaded from 
@@ -127,6 +135,9 @@ class DiskManager {
   void Flush();
 
  private:
+  void BeforeIO(IOOperation operation);
+  bool failed_ = false;
+  IOHook io_hook_;
   PageID next_page_id_ = INVALID_PAGE_ID;
 
   // In case deletions happened, reuse PageIDs (and therefore database offsets).

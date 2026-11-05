@@ -45,6 +45,7 @@ class LRUReplacer {
    * @return true if a victim was found; false if no evictable frames exist.
    */
   bool Evict(FrameID* frame_id);
+  bool Peek(FrameID* frame_id) const;
 
   /**
    * Returns the number of frames currently eligible for eviction.

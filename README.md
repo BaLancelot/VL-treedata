@@ -88,3 +88,36 @@ Checkpoints support clean close/reopen, not crash recovery or transactions.
 They overwrite metadata in place and are not atomic. Stream flushing does not
 provide an fsync guarantee against power loss. Write-ahead logging or another
 recovery mechanism remains future work.
+
+## Failure handling
+
+Invalid page requests throw without disabling a healthy database. A detected
+read, write, seek, or flush error makes DiskManager terminally failed: further
+I/O and allocator mutations are rejected. Database also becomes terminally
+failed if a checkpoint throws, because metadata may already have changed.
+`Close()` always releases the file. If the database had already failed, it
+releases without another checkpoint and throws; later `Close()` calls do nothing.
+Destructors never propagate save errors and never retry a failed checkpoint.
+Normal stream teardown may still flush buffered bytes; this policy is not rollback.
+
+Page allocation writes a zero-filled page before committing its allocator ID.
+This preserves allocator bookkeeping if that write reports an error; success
+still means stream acceptance, not durable storage. BufferPool now uses this
+same allocation path, adding an initial zero-page write. Frame replacement keeps
+the old frame and its eviction eligibility until required I/O succeeds.
+BufferPool destruction makes a best-effort flush only while the disk is healthy;
+call `FlushAllPages()` explicitly to observe errors. Existing pins may still be
+released with `UnpinPage()` after failure, but new pool work is rejected.
+
+Failed creation attempts best-effort removal of the newly created file. Existing
+paths are never removed by the duplicate-create rejection path. This relies on
+the existing single-owner rule: another process must not replace the path during
+creation.
+
+An optional DiskManager I/O hook (also accepted by Database) lets tests throw
+before a selected read, write, or flush. The hook must not reenter or mutate the
+manager. The failure tests cover rejected fetches, allocator preservation,
+eviction errors, destructor errors, checkpoint failures, creation cleanup, and
+a real short read. Injected failures do not simulate every partial-write or
+power-loss outcome. A failed checkpoint may leave an unusable file; reopening
+is not a recovery mechanism and the previous checkpoint is not guaranteed intact.

@@ -32,9 +32,19 @@ void LRUReplacer::Unpin(FrameID frame_id) {
   }
 
   lru_list_.push_front(frame_id);
-  lru_map_[frame_id] = lru_list_.begin();
+  try {
+    lru_map_.emplace(frame_id, lru_list_.begin());
+  } catch (...) {
+    lru_list_.pop_front();
+    throw;
+  }
 }
 
 size_t LRUReplacer::Size() const {
   return lru_list_.size();
+}
+bool LRUReplacer::Peek(FrameID* frame_id) const {
+  if (lru_list_.empty()) return false;
+  *frame_id = lru_list_.back();
+  return true;
 }

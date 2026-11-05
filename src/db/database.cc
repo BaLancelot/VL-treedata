@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <set>
 #include <stdexcept>
+#include <utility>
 #include <unistd.h>
 
 namespace {
@@ -40,17 +41,24 @@ void Check(bool valid, const char* message) {
 }
 }  // namespace
 
-Database::Database(const std::filesystem::path& path, Mode mode) {
+Database::Database(const std::filesystem::path& path, Mode mode, DiskManager::IOHook hook) {
   if (mode == Mode::Create) {
     // Exclusive creation must never truncate an existing database.
     int descriptor = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
     Check(descriptor != -1, "Cannot create database: path exists or is inaccessible");
     ::close(descriptor);
-    disk_ = std::make_unique<DiskManager>(path);
-    disk_->RestoreMetadataState({}, 1);
-    Checkpoint();
+    try {
+      disk_ = std::make_unique<DiskManager>(path, std::move(hook));
+      disk_->RestoreMetadataState({}, 1);
+      Checkpoint();
+    } catch (...) {
+      disk_.reset();
+      std::error_code ignored;
+      std::filesystem::remove(path, ignored);
+      throw;
+    }
   } else {
-    disk_ = std::make_unique<DiskManager>(path);
+    disk_ = std::make_unique<DiskManager>(path, std::move(hook));
     LoadMetadata(path);
   }
 }
@@ -65,6 +73,8 @@ Database::~Database() {
 
 void Database::RequireOpen() const {
   Check(disk_ != nullptr, "Database is closed");
+  Check(!failed_, "Database failed; close without saving");
+  disk_->RequireHealthy();
 }
 
 void Database::RequireUserPage(PageID id) const {
@@ -83,9 +93,7 @@ Page Database::AllocatePage() {
   Check(!disk_->GetReusablePageIDs().empty() ||
             disk_->GetNextPageID() < INVALID_PAGE_ID - 1,
         "Page ID space exhausted");
-  Page page(disk_->AllocatePageID());
-  disk_->WritePage(page);
-  return page;
+  return disk_->AllocatePage();
 }
 
 Page Database::ReadPage(PageID id) {
@@ -129,47 +137,53 @@ PageID Database::GetFitPageID(size_t bytes) const {
 
 void Database::Checkpoint() {
   RequireOpen();
-  const auto& records = records_.GetMetadataState();
-  Check(records.size() <= UINT32_MAX && disk_->GetReusablePageIDs().size() <= UINT32_MAX,
-        "Metadata count exceeds file format limits");
-  // Keep overflow pages reserved across checkpoints, appending when needed.
-  while (metadata_pages_.size() * WORDS_PER_PAGE <
-         disk_->GetReusablePageIDs().size() + 2 * records.size()) {
-    Check(disk_->GetNextPageID() < INVALID_PAGE_ID - 1,
-          "Page ID space exhausted");
-    metadata_pages_.push_back(disk_->AllocatePageID(false));
-  }
-  std::vector<uint32_t> words(disk_->GetReusablePageIDs().begin(),
-                              disk_->GetReusablePageIDs().end());
-  for (const auto& [id, space] : records) {
-    words.push_back(id);
-    words.push_back(space);
-  }
-  size_t position = 0;
-  for (size_t i = 0; i < metadata_pages_.size(); ++i) {
-    Page page(metadata_pages_[i]);
-    page.SetPageType(PageType::METADATA);
-    Put(page, CHAIN_NEXT_OFFSET,
-        i + 1 < metadata_pages_.size() ? metadata_pages_[i + 1] : INVALID_PAGE_ID);
-    auto count = std::min(WORDS_PER_PAGE, words.size() - position);
-    Put(page, CHAIN_COUNT_OFFSET, static_cast<uint32_t>(count));
-    for (size_t j = 0; j < count; ++j) {
-      Put(page, CHAIN_DATA_OFFSET + j * 4, words[position++]);
+  try {
+    const auto& records = records_.GetMetadataState();
+    Check(records.size() <= UINT32_MAX && disk_->GetReusablePageIDs().size() <= UINT32_MAX,
+          "Metadata count exceeds file format limits");
+    // Keep overflow pages reserved across checkpoints, appending when needed.
+    while (metadata_pages_.size() * WORDS_PER_PAGE <
+           disk_->GetReusablePageIDs().size() + 2 * records.size()) {
+      Check(disk_->GetNextPageID() < INVALID_PAGE_ID - 1,
+            "Page ID space exhausted");
+      metadata_pages_.reserve(metadata_pages_.size() + 1);
+      metadata_pages_.push_back(disk_->AllocatePageID(false));
     }
-    disk_->WritePage(page);
+    std::vector<uint32_t> words(disk_->GetReusablePageIDs().begin(),
+                                disk_->GetReusablePageIDs().end());
+    for (const auto& [id, space] : records) {
+      words.push_back(id);
+      words.push_back(space);
+    }
+    size_t position = 0;
+    for (size_t i = 0; i < metadata_pages_.size(); ++i) {
+      Page page(metadata_pages_[i]);
+      page.SetPageType(PageType::METADATA);
+      Put(page, CHAIN_NEXT_OFFSET,
+          i + 1 < metadata_pages_.size() ? metadata_pages_[i + 1] : INVALID_PAGE_ID);
+      auto count = std::min(WORDS_PER_PAGE, words.size() - position);
+      Put(page, CHAIN_COUNT_OFFSET, static_cast<uint32_t>(count));
+      for (size_t j = 0; j < count; ++j) {
+        Put(page, CHAIN_DATA_OFFSET + j * 4, words[position++]);
+      }
+      disk_->WritePage(page);
+    }
+    disk_->Flush();
+    Page header(0);
+    header.SetPageType(PageType::METADATA);
+    std::memcpy(header.GetData() + MAGIC_OFFSET, MAGIC, 8);
+    Put(header, VERSION_OFFSET, VERSION);
+    Put(header, ROOT_OFFSET, root_);
+    Put(header, NEXT_OFFSET, disk_->GetNextPageID());
+    Put(header, HEAD_OFFSET, metadata_pages_.empty() ? INVALID_PAGE_ID : metadata_pages_[0]);
+    Put(header, FREE_COUNT_OFFSET, static_cast<uint32_t>(disk_->GetReusablePageIDs().size()));
+    Put(header, RECORD_COUNT_OFFSET, static_cast<uint32_t>(records.size()));
+    disk_->WritePage(header);
+    disk_->Flush();
+  } catch (...) {
+    failed_ = true;
+    throw;
   }
-  disk_->Flush();
-  Page header(0);
-  header.SetPageType(PageType::METADATA);
-  std::memcpy(header.GetData() + MAGIC_OFFSET, MAGIC, 8);
-  Put(header, VERSION_OFFSET, VERSION);
-  Put(header, ROOT_OFFSET, root_);
-  Put(header, NEXT_OFFSET, disk_->GetNextPageID());
-  Put(header, HEAD_OFFSET, metadata_pages_.empty() ? INVALID_PAGE_ID : metadata_pages_[0]);
-  Put(header, FREE_COUNT_OFFSET, static_cast<uint32_t>(disk_->GetReusablePageIDs().size()));
-  Put(header, RECORD_COUNT_OFFSET, static_cast<uint32_t>(records.size()));
-  disk_->WritePage(header);
-  disk_->Flush();
 }
 
 void Database::LoadMetadata(const std::filesystem::path& path) {
@@ -226,6 +240,15 @@ void Database::LoadMetadata(const std::filesystem::path& path) {
 
 void Database::Close() {
   if (!disk_) return;
-  Checkpoint();
+  if (failed_ || disk_->HasFailed()) {
+    disk_.reset();
+    throw std::runtime_error("Database closed after failure; changes were not checkpointed");
+  }
+  try {
+    Checkpoint();
+  } catch (...) {
+    disk_.reset();
+    throw;
+  }
   disk_.reset();
 }

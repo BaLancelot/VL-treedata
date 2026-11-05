@@ -38,3 +38,7 @@ add_test(NAME buffer_pool_test COMMAND buffer_pool_test)
 add_executable(database_test tests/database_test.cc)
 target_link_libraries(database_test PRIVATE vl_storage)
 add_test(NAME database_test COMMAND database_test)
+
+add_executable(storage_failure_test tests/storage_failure_test.cc)
+target_link_libraries(storage_failure_test PRIVATE vl_storage)
+add_test(NAME storage_failure_test COMMAND storage_failure_test)

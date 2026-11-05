@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <list>
 #include <map>
+#include <memory>
 
 constexpr FrameID INVALID_FRAME_ID = UINT16_MAX;
 
@@ -49,9 +50,11 @@ class BufferPool {
   BufferPool(size_t pool_size, DiskManager& disk_manager);
 
   /**
-   * Flushes dirty resident pages and releases BufferPool memory.
+   * Best-effort flush; never throws. Call FlushAllPages explicitly to observe errors.
    */
-  ~BufferPool();
+  ~BufferPool() noexcept;
+  BufferPool(const BufferPool&) = delete;
+  BufferPool& operator=(const BufferPool&) = delete;
 
   /**
    * Fetches an existing page into memory and pins it.
@@ -92,9 +95,9 @@ class BufferPool {
   void FlushAllPages();
 
   /**
-   * Allocates a new persistent PageID and loads a new page into a frame.
+   * Writes a zero page, commits its PageID, and loads it into a frame.
    * Obtains either a free frame, or an unpinned LRU victim. A dirty victim
-   * is flushed and its data reset afterwards before the reuse.
+   * is flushed before reuse. Failures leave the frame and output ID unchanged.
    *
    * @param page_out output parameter receiving the newly allocated PageID.
    * @return pointer to the newly created pinned page, or nullptr if every frame
@@ -148,7 +151,7 @@ class BufferPool {
   std::list<FrameID> free_frames_;
 
   // heap allocated array of pool pages
-  Page* pages_;
+  std::unique_ptr<Page[]> pages_;
 
   // DiskManager reference (owner should create it)
   DiskManager& disk_manager_;

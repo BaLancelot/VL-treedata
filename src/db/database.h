@@ -13,7 +13,7 @@
 class Database {
  public:
   enum class Mode { Create, Open };
-  Database(const std::filesystem::path& path, Mode mode);
+  Database(const std::filesystem::path& path, Mode mode, DiskManager::IOHook hook = {});
   ~Database();
   Database(const Database&) = delete;
   Database& operator=(const Database&) = delete;
@@ -29,13 +29,16 @@ class Database {
   PageID GetFitPageID(size_t bytes) const;
 
   void Checkpoint();
-  void Close();  // Idempotent. Other operations fail after closing.
+  // Releases the file even when saving fails. After a previous failure, releases
+  // without checkpointing and throws. Subsequent Close calls are no-ops.
+  void Close();
 
  private:
   void RequireOpen() const;
   void RequireUserPage(PageID id) const;
   void LoadMetadata(const std::filesystem::path& path);
 
+  bool failed_ = false;
   std::unique_ptr<DiskManager> disk_;
   RecordManager records_;
   PageID root_ = INVALID_PAGE_ID;

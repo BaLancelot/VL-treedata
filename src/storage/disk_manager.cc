@@ -2,9 +2,10 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <utility>
 
-DiskManager::DiskManager(std::filesystem::path file)
-  : db_file_path_(file), db_file_(file,
+DiskManager::DiskManager(std::filesystem::path file, IOHook hook)
+  : io_hook_(std::move(hook)), db_file_path_(file), db_file_(file,
                                   std::ios::in |
                                   std::ios::out |
                                   std::ios::binary) {
@@ -17,6 +18,7 @@ DiskManager::DiskManager(std::filesystem::path file)
 
 void DiskManager::RestoreMetadataState(const std::vector<PageID>& reusable_page_ids,
                                        PageID next_page_id) {
+  RequireHealthy();
   reusable_page_ids_ = reusable_page_ids;
   next_page_id_ = next_page_id;
   metadata_initialized_ = true;
@@ -31,6 +33,7 @@ const std::vector<PageID>& DiskManager::GetReusablePageIDs() const{
 }
 
 void DiskManager::WritePage(const Page& page) {
+  RequireHealthy();
   if (!metadata_initialized_) {
     throw std::runtime_error(
         "Write not allowed until DiskManager is properly initialized.");
@@ -40,20 +43,24 @@ void DiskManager::WritePage(const Page& page) {
       page.GetPageID()) * PAGE_SIZE;
   
   // Set position of WRITE pointer
+  BeforeIO(IOOperation::Write);
   db_file_.seekp(offset);
 
   if (!db_file_) {
+    failed_ = true;
     throw std::runtime_error("Failed to navigate database file.");
   }
 
   db_file_.write(reinterpret_cast<const char*>(page.GetData()), PAGE_SIZE);
 
   if (!db_file_) {
+    failed_ = true;
     throw std::runtime_error("Failed to write to database file.");
   }
 }
 
 Page DiskManager::ReadPage(PageID page_id) {
+  RequireHealthy();
   if (!metadata_initialized_ && page_id > 0) {
     throw std::runtime_error(
         "Reading outside of PageID 0 is not allowed" 
@@ -70,19 +77,23 @@ Page DiskManager::ReadPage(PageID page_id) {
   std::streamoff offset = static_cast<std::streamoff>(page_id) * PAGE_SIZE;
 
   // Set position of READ pointer
+  BeforeIO(IOOperation::Read);
   db_file_.seekg(offset);
 
   if (!db_file_) {
+    failed_ = true;
     throw std::runtime_error("Failed to navigate database file.");
   }
 
   db_file_.read(reinterpret_cast<char*>(read_res.GetData()), PAGE_SIZE);
 
   if (db_file_.gcount() != static_cast<std::streamsize>(PAGE_SIZE)) {
+    failed_ = true;
     throw std::runtime_error("Failed to read complete database page.");
   }
 
   if (db_file_.bad()) {
+    failed_ = true;
     throw std::runtime_error("I/O error while reading database file.");
   }
 
@@ -90,6 +101,7 @@ Page DiskManager::ReadPage(PageID page_id) {
 }
 
 void DiskManager::DeletePage(PageID page_id) {
+  RequireHealthy();
   if (page_id == 0 || page_id >= next_page_id_) {
     throw std::runtime_error("Invalid PageID");
   }
@@ -109,6 +121,7 @@ void DiskManager::DeletePage(PageID page_id) {
 
 
 PageID DiskManager::AllocatePageID(bool reuse_deleted) {
+  RequireHealthy();
   if (!metadata_initialized_) {
     throw std::runtime_error(
         "AllocatePageID is not allowed until DiskManager is properly initialized.");
@@ -132,8 +145,36 @@ PageID DiskManager::AllocatePageID(bool reuse_deleted) {
 }
 
 void DiskManager::Flush() {
+  BeforeIO(IOOperation::Flush);
   db_file_.flush();
   if (!db_file_) {
+    failed_ = true;
     throw std::runtime_error("Failed to flush database file.");
   }
+}
+
+void DiskManager::RequireHealthy() const {
+  if (failed_) throw std::runtime_error("DiskManager failed; release it without further I/O.");
+}
+
+void DiskManager::BeforeIO(IOOperation operation) {
+  RequireHealthy();
+  try {
+    if (io_hook_) io_hook_(operation);
+  } catch (...) {
+    failed_ = true;
+    throw;
+  }
+}
+
+Page DiskManager::AllocatePage() {
+  RequireHealthy();
+  if (!metadata_initialized_ ||
+      (reusable_page_ids_.empty() && next_page_id_ >= INVALID_PAGE_ID - 1)) {
+    throw std::runtime_error("Allocator unavailable or exhausted.");
+  }
+  Page page(reusable_page_ids_.empty() ? next_page_id_ : reusable_page_ids_.back());
+  WritePage(page);
+  AllocatePageID();  // Non-allocating commit after successful initialization.
+  return page;
 }
