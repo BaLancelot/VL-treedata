@@ -52,6 +52,10 @@ class BPlusInternalPage {
                                       + sizeof(PageID);
   static constexpr size_t INTERNAL_ENTRY_SIZE = sizeof(Key) + sizeof(PageID);
 
+ public:
+  static constexpr size_t MAX_ENTRIES = (PAGE_SIZE - HEADER_SIZE) / INTERNAL_ENTRY_SIZE;
+
+ private:
   Page& page_;
 };
 

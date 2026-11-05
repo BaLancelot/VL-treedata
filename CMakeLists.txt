@@ -14,6 +14,7 @@ add_library(vl_storage
     src/storage/lru_replacer.cc
     src/record/record_page.cc
     src/record/record_manager.cc
+    src/index/bplus_tree.cc
     src/index/bplus_internal_page.cc
     src/index/bplus_leaf_page.cc
 )
@@ -48,3 +49,7 @@ add_test(NAME storage_failure_test COMMAND storage_failure_test)
 add_executable(database_record_test tests/database_record_test.cc)
 target_link_libraries(database_record_test PRIVATE vl_storage)
 add_test(NAME database_record_test COMMAND database_record_test)
+
+add_executable(bplus_tree_test tests/bplus_tree_test.cc)
+target_link_libraries(bplus_tree_test PRIVATE vl_storage)
+add_test(NAME bplus_tree_test COMMAND bplus_tree_test)

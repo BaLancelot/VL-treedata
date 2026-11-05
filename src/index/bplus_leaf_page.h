@@ -67,6 +67,10 @@ class BPlusLeafPage {
   static constexpr size_t LEAF_ENTRY_SIZE = sizeof(Key) + sizeof(PageID)
                                           + sizeof(uint16_t);
 
+ public:
+  static constexpr size_t MAX_ENTRIES = (PAGE_SIZE - HEADER_SIZE) / LEAF_ENTRY_SIZE;
+
+ private:
   Page& page_;
 };
 

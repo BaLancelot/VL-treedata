@@ -43,6 +43,8 @@ class Database {
   void Close();
 
  private:
+  // Multi-page tree mutations must disable saving if an operation fails midway.
+  friend class BPlusTree;
   void RequireOpen() const;
   void RequireUserPage(PageID id) const;
   Page ReadRecordPage(PageID id);

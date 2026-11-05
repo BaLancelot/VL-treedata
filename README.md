@@ -2,8 +2,8 @@
 
 A C++17 page-based database in development. The database lifecycle supports
 creating a file, persisting pages and metadata, and reopening after a clean
-shutdown. Key-based operations, the B+ tree algorithms, and the CLI are not yet
-implemented.
+shutdown. A B+ tree supports unique-key lookup and insertion. Index deletion,
+serialization, and the CLI are not yet implemented.
 
 ## Build and test
 
@@ -108,6 +108,52 @@ overestimated entry, but it does not scan for missing or underestimated entries.
 If publishing a changed record page or directory fails, Database stops further
 work and does not checkpoint potentially inconsistent state. This is not a
 transaction or rollback guarantee.
+
+## B+ tree lookup and insertion
+
+```cpp
+#include "db/database.h"
+#include "index/bplus_tree.h"
+
+Database db("indexed.db", Database::Mode::Create);
+BPlusTree tree(db); // Non-owning facade; db must outlive tree.
+RecordID record = db.InsertRecord({std::byte{42}});
+bool inserted = tree.Insert(100, record);
+if (auto found = tree.Lookup(100)) {
+  auto bytes = db.ReadRecord(*found);
+}
+db.Close();
+```
+
+Each Database has one index, rooted at its persisted root ID. Keys are unsigned
+64-bit integers, including zero and UINT64_MAX. `Lookup` returns
+`std::optional<RecordID>`; a missing key gives `std::nullopt`. `Insert` returns
+false for duplicates without replacing their mapping. New keys must reference
+an existing live record. Several keys may reference the same record. Inserting
+a record and indexing it are separate operations, not an atomic transaction;
+check for a duplicate before creating a record if you want to avoid an orphan.
+
+Leaves store sorted `(key, RecordID)` entries (291 per page). Internal nodes
+store a first child plus up to 340 `(separator, right child)` entries. A separator
+is the minimum key in its right subtree, so lookup follows the right child on
+equality. Full leaves split evenly and copy a separator upward. Full internal
+nodes promote their middle separator. Splits update parent IDs and both leaf
+sibling links; a root split creates a new persisted root. Existing node layouts
+and metadata format version 1 are unchanged, including native byte order for
+index pages.
+
+The tree uses Database's buffered page API and works with a one-frame pool;
+operations hold detached page copies, not long-lived pins. Node type, count,
+key ordering, parent references, and cycles along lookup paths are checked.
+This is not a full corruption checker. If an insertion fails after mutation
+begins, Database rejects further work and closes without another checkpoint.
+Already-written pages are not rolled back; a partial split can damage the file.
+
+Index deletion, merging, range scans, and automatic record/index lifetime
+coordination are not implemented. Do not delete/reuse an indexed record, alter
+tree pages through raw page APIs, or replace the root while using the index.
+Lookup returns the stored RecordID; it does not revalidate the record's lifetime.
+Changes persist on successful checkpoint or close, without crash recovery.
 
 ## Metadata format, version 1
 
