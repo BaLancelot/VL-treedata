@@ -193,3 +193,154 @@ bool BPlusTree::Insert(Key key, RecordID record) {
     throw;
   }
 }
+
+namespace {
+std::vector<LeafEntry> LeafEntries(Page& page) {
+  BPlusLeafPage leaf(page);
+  std::vector<LeafEntry> entries;
+  for (uint16_t i = 0; i < leaf.GetEntryCount(); ++i) entries.push_back(leaf.GetEntry(i));
+  return entries;
+}
+void InternalEntries(Page& page, std::vector<Key>& keys, std::vector<PageID>& children) {
+  BPlusInternalPage node(page);
+  children.push_back(node.GetFirstChildPageID());
+  for (uint16_t i = 0; i < node.GetKeyCount(); ++i) {
+    keys.push_back(node.GetEntryKey(i));
+    children.push_back(node.GetEntryChildPageID(i));
+  }
+}
+size_t EntryCount(Page& page) {
+  return page.GetPageType() == PageType::BPLUS_LEAF
+      ? BPlusLeafPage(page).GetEntryCount() : BPlusInternalPage(page).GetKeyCount();
+}
+} // namespace
+
+void BPlusTree::Rebalance(std::vector<Key>& keys, std::vector<PageID>& children,
+                         size_t position, PageID parent) {
+  auto child = ReadNode(children[position], parent);
+  const bool leaf = child.GetPageType() == PageType::BPLUS_LEAF;
+  const size_t minimum = leaf ? (BPlusLeafPage::MAX_ENTRIES + 1) / 2
+                              : BPlusInternalPage::MAX_ENTRIES / 2;
+  if (EntryCount(child) >= minimum) return;
+
+  // Prefer a sibling with spare entries; otherwise merge with an adjacent one.
+  size_t left_position = position ? position - 1 : position;
+  bool redistribute = false;
+  if (position > 0) {
+    auto left = ReadNode(children[position - 1], parent);
+    Require(left.GetPageType() == child.GetPageType(), "Sibling type mismatch");
+    redistribute = EntryCount(left) > minimum;
+  }
+  if (!redistribute && position + 1 < children.size()) {
+    auto right = ReadNode(children[position + 1], parent);
+    Require(right.GetPageType() == child.GetPageType(), "Sibling type mismatch");
+    if (EntryCount(right) > minimum) {
+      left_position = position;
+      redistribute = true;
+    }
+  }
+  Require(left_position + 1 < children.size(), "Missing sibling during deletion");
+  auto left = ReadNode(children[left_position], parent);
+  auto right = ReadNode(children[left_position + 1], parent);
+  Require(left.GetPageType() == right.GetPageType(), "Sibling type mismatch");
+  if (leaf) {
+    BPlusLeafPage l(left), r(right);
+    Require(l.GetNextLeafPageID() == right.GetPageID() &&
+                r.GetPreviousLeafPageID() == left.GetPageID(), "Invalid sibling links");
+    const auto previous = l.GetPreviousLeafPageID(), next = r.GetNextLeafPageID();
+    auto entries = LeafEntries(left);
+    auto right_entries = LeafEntries(right);
+    entries.insert(entries.end(), right_entries.begin(), right_entries.end());
+    if (redistribute) {
+      const size_t middle = entries.size() / 2;
+      WriteLeaf(left, parent, previous, right.GetPageID(), entries, 0, middle);
+      WriteLeaf(right, parent, left.GetPageID(), next, entries, middle, entries.size());
+      keys[left_position] = entries[middle].key;
+    } else {
+      WriteLeaf(left, parent, previous, next, entries, 0, entries.size());
+      if (next != INVALID_PAGE_ID) {
+        auto neighbor = db_.ReadPage(next);
+        Require(neighbor.GetPageType() == PageType::BPLUS_LEAF &&
+                    BPlusLeafPage(neighbor).GetPreviousLeafPageID() == right.GetPageID(),
+                "Invalid next leaf link");
+        BPlusLeafPage(neighbor).SetPreviousLeafPageID(left.GetPageID());
+        db_.WritePage(neighbor);
+      }
+    }
+  } else {
+    std::vector<Key> combined_keys;
+    std::vector<PageID> combined_children;
+    InternalEntries(left, combined_keys, combined_children);
+    combined_keys.push_back(keys[left_position]);
+    InternalEntries(right, combined_keys, combined_children);
+    if (redistribute) {
+      const size_t middle = combined_keys.size() / 2;
+      WriteInternal(left, parent, combined_keys, combined_children, 0, middle);
+      WriteInternal(right, parent, combined_keys, combined_children, middle + 1, combined_keys.size());
+      keys[left_position] = combined_keys[middle];
+      for (size_t i = 0; i < combined_children.size(); ++i)
+        SetParent(combined_children[i], i <= middle ? left.GetPageID() : right.GetPageID());
+    } else {
+      WriteInternal(left, parent, combined_keys, combined_children, 0, combined_keys.size());
+      for (auto id : combined_children) SetParent(id, left.GetPageID());
+    }
+  }
+  db_.WritePage(left);
+  if (redistribute) db_.WritePage(right);
+  else {
+    db_.DeletePage(right.GetPageID());
+    keys.erase(keys.begin() + left_position);
+    children.erase(children.begin() + left_position + 1);
+  }
+}
+
+std::optional<Key> BPlusTree::DeleteNode(PageID id, PageID parent, Key key) {
+  auto page = ReadNode(id, parent);
+  if (page.GetPageType() == PageType::BPLUS_LEAF) {
+    BPlusLeafPage leaf(page);
+    const auto previous = leaf.GetPreviousLeafPageID(), next = leaf.GetNextLeafPageID();
+    auto entries = LeafEntries(page);
+    auto found = std::lower_bound(entries.begin(), entries.end(), key,
+        [](const LeafEntry& entry, Key value) { return entry.key < value; });
+    Require(found != entries.end() && found->key == key, "Key disappeared during deletion");
+    const bool changed_minimum = found == entries.begin();
+    entries.erase(found);
+    WriteLeaf(page, parent, previous, next, entries, 0, entries.size());
+    db_.WritePage(page);
+    if (changed_minimum && !entries.empty()) return entries.front().key;
+    return std::nullopt;
+  }
+  std::vector<Key> keys;
+  std::vector<PageID> children;
+  InternalEntries(page, keys, children);
+  const size_t position = std::upper_bound(keys.begin(), keys.end(), key) - keys.begin();
+  auto minimum = DeleteNode(children[position], id, key);
+  if (minimum && position > 0) keys[position - 1] = *minimum;
+  Rebalance(keys, children, position, id);
+  WriteInternal(page, parent, keys, children, 0, keys.size());
+  db_.WritePage(page);
+  // Only a change in the first child's minimum propagates to our parent.
+  return position == 0 ? minimum : std::nullopt;
+}
+
+bool BPlusTree::Delete(Key key) {
+  if (!Lookup(key)) return false;
+  const auto root = db_.GetRootPageID();
+  try {
+    DeleteNode(root, INVALID_PAGE_ID, key);
+    auto page = db_.ReadPage(root);
+    if (EntryCount(page) == 0) {
+      PageID replacement = INVALID_PAGE_ID;
+      if (page.GetPageType() == PageType::BPLUS_INTERNAL) {
+        replacement = BPlusInternalPage(page).GetFirstChildPageID();
+        SetParent(replacement, INVALID_PAGE_ID);
+      }
+      db_.SetRootPageID(replacement); // Clear the root reference before freeing it.
+      db_.DeletePage(root);
+    }
+    return true;
+  } catch (...) {
+    db_.failed_ = true; // Multi-page edits cannot be rolled back safely.
+    throw;
+  }
+}

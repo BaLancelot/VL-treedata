@@ -2,8 +2,8 @@
 
 A C++17 page-based database in development. The database lifecycle supports
 creating a file, persisting pages and metadata, and reopening after a clean
-shutdown. A B+ tree supports unique-key lookup and insertion. Index deletion,
-serialization, and the CLI are not yet implemented.
+shutdown. A B+ tree supports unique-key lookup, insertion, and deletion.
+Serialization and the CLI are not yet implemented.
 
 ## Build and test
 
@@ -109,7 +109,7 @@ If publishing a changed record page or directory fails, Database stops further
 work and does not checkpoint potentially inconsistent state. This is not a
 transaction or rollback guarantee.
 
-## B+ tree lookup and insertion
+## B+ tree lookup, insertion, and deletion
 
 ```cpp
 #include "db/database.h"
@@ -142,15 +142,29 @@ sibling links; a root split creates a new persisted root. Existing node layouts
 and metadata format version 1 are unchanged, including native byte order for
 index pages.
 
+`tree.Delete(key)` removes only the key-to-RecordID mapping and returns true;
+a missing key returns false without mutation. The referenced record remains
+alive, including when several keys reference it. To remove a record too, first
+remove all its index references, then call `db.DeleteRecord(record)`.
+
+Deletion updates separators when subtree minima change. Non-root leaves retain
+at least 146 entries and non-root internal nodes at least 170 separators. An
+underfilled node redistributes entries with an adjacent sibling that has spare
+capacity; otherwise the pair merges. Internal redistribution moves the parent
+separator between nodes and updates moved children's parent IDs. Leaf merges
+repair both sibling links. Merged-away pages return to the page allocator. A
+root with one child collapses to that child; deleting the last key clears the
+root and frees the final leaf. An empty tree can be reopened and populated again.
+
 The tree uses Database's buffered page API and works with a one-frame pool;
 operations hold detached page copies, not long-lived pins. Node type, count,
 key ordering, parent references, and cycles along lookup paths are checked.
-This is not a full corruption checker. If an insertion fails after mutation
+This is not a full corruption checker. If an insertion or deletion fails after mutation
 begins, Database rejects further work and closes without another checkpoint.
-Already-written pages are not rolled back; a partial split can damage the file.
+Already-written pages are not rolled back; a partial split or merge can damage the file.
 
-Index deletion, merging, range scans, and automatic record/index lifetime
-coordination are not implemented. Do not delete/reuse an indexed record, alter
+Range scans and automatic record/index lifetime coordination are not implemented.
+Do not delete/reuse a record while any key still references it, alter
 tree pages through raw page APIs, or replace the root while using the index.
 Lookup returns the stored RecordID; it does not revalidate the record's lifetime.
 Changes persist on successful checkpoint or close, without crash recovery.

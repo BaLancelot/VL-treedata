@@ -5,11 +5,12 @@
 #include "bplus_leaf_page.h"
 
 #include <optional>
+#include <vector>
 
 class Database;
 
 // One unique-key index per Database, using its persisted root ID.
-// Database must outlive this non-owning facade. No deletion or transactions yet.
+// Database must outlive this non-owning facade. No transactions or crash recovery.
 class BPlusTree {
  public:
   explicit BPlusTree(Database& database) : db_(database) {}
@@ -17,11 +18,16 @@ class BPlusTree {
   // Returns false for a duplicate without replacing the original mapping.
   // New mappings must reference a live record. Caller owns record lifetime.
   bool Insert(Key key, RecordID record);
+  // Removes only the index entry; the referenced record remains alive.
+  bool Delete(Key key);
 
  private:
   struct Split { Key separator; PageID right; };
   Page ReadNode(PageID id, PageID parent);
   std::optional<Split> InsertNode(PageID id, PageID parent, Key key, RecordID record);
+  std::optional<Key> DeleteNode(PageID id, PageID parent, Key key);
+  void Rebalance(std::vector<Key>& keys, std::vector<PageID>& children,
+                 size_t position, PageID parent);
   void SetParent(PageID id, PageID parent);
   Database& db_;
 };

@@ -71,6 +71,10 @@ Range Inspect(Database& db, PageID id, PageID parent, std::set<PageID>& seen,
   return result;
 }
 size_t CheckTree(Database& db, size_t count) {
+  if (count == 0) {
+    Require(db.GetRootPageID() == INVALID_PAGE_ID, "Empty tree retained root");
+    return 0;
+  }
   std::set<PageID> seen;
   std::vector<PageID> leaves;
   auto range = Inspect(db, db.GetRootPageID(), INVALID_PAGE_ID, seen, leaves);
@@ -152,6 +156,157 @@ void TestDeep(const std::filesystem::path& path) {
   for (Key i = 0; i < 1000; ++i)
     Require(tree.Lookup(i * 2 + 1).has_value(), "Post-reopen insert not persisted");
 }
+void TestLeafDeletion(const std::filesystem::path& path, bool descending, size_t count) {
+  RecordID record;
+  PageID old_root;
+  {
+    Database db(path, Database::Mode::Create, {}, 1);
+    BPlusTree tree(db);
+    Require(!tree.Delete(0), "Empty deletion succeeded");
+    record = db.InsertRecord({std::byte{42}});
+    for (size_t i = 0; i < count; ++i)
+      tree.Insert(descending ? count - 1 - i : i, record);
+    old_root = db.GetRootPageID();
+    const Key victim = descending ? count - 1 : 0;
+    Require(tree.Delete(victim), "Existing key not deleted");
+    Require(!tree.Delete(victim), "Repeated delete succeeded");
+    Require(!tree.Lookup(victim), "Deleted key still found");
+    const auto depth = CheckTree(db, count - 1);
+    if (count == 292) {
+      Require(depth == 1 && db.GetRootPageID() != old_root, "Merge did not collapse root");
+      Reject([&] { db.ReadPage(old_root); });
+    } else {
+      Require(depth == 2 && db.GetRootPageID() == old_root, "Borrow unexpectedly merged");
+    }
+    Require(db.ReadRecord(record) == std::vector<std::byte>{std::byte{42}},
+            "Index deletion destroyed shared record");
+    db.Close();
+  }
+  PageID last_root;
+  {
+    Database db(path, Database::Mode::Open, {}, 1);
+    BPlusTree tree(db);
+    CheckTree(db, count - 1);
+    size_t remaining = count - 1;
+    for (size_t i = 0; i < count; ++i) {
+      const Key key = descending ? count - 1 - i : i;
+      last_root = db.GetRootPageID();
+      if (tree.Delete(key)) --remaining;
+      CheckTree(db, remaining);
+    }
+    Require(!tree.Lookup(0), "Empty tree lookup found key");
+    // Last root ID should become available through the shared allocator.
+    auto reused = db.AllocatePage();
+    Require(reused.GetPageID() == last_root, "Deleted root ID was not reused");
+    db.DeletePage(reused.GetPageID());
+    db.Close();
+  }
+  Database db(path, Database::Mode::Open, {}, 1);
+  BPlusTree tree(db);
+  CheckTree(db, 0);
+  Require(tree.Insert(UINT64_MAX, record), "Insertion after empty reopen failed");
+  Require(tree.Delete(UINT64_MAX), "Maximum key deletion failed");
+  CheckTree(db, 0);
+}
+
+void TestDeepDeletion(const std::filesystem::path& path) {
+  // Reuse the persisted three-level fixture from TestDeep.
+  std::set<Key> remaining;
+  constexpr size_t count = BPlusLeafPage::MAX_ENTRIES * (BPlusInternalPage::MAX_ENTRIES + 1) + 1;
+  for (Key i = 0; i < count; ++i) remaining.insert(i * 2);
+  for (Key i = 0; i < 1000; ++i) remaining.insert(i * 2 + 1);
+  std::vector<Key> order;
+  auto working = remaining;
+  for (size_t i = 0; i < count / 3; ++i) {
+    order.push_back(*working.begin());
+    working.erase(working.begin());
+  }
+  for (size_t i = 0; i < count / 3; ++i) {
+    auto last = std::prev(working.end());
+    order.push_back(*last);
+    working.erase(last);
+  }
+  std::vector<Key> shuffled(working.begin(), working.end());
+  std::mt19937 random(789);
+  std::shuffle(shuffled.begin(), shuffled.end(), random);
+  order.insert(order.end(), shuffled.begin(), shuffled.end());
+  // Reopen halfway through deletion to exercise persisted rebalancing state.
+  for (int phase = 0; phase < 2; ++phase) {
+    Database db(path, Database::Mode::Open, {}, 1);
+    BPlusTree tree(db);
+    CheckTree(db, remaining.size());
+    const size_t begin = phase == 0 ? 0 : order.size() / 2;
+    const size_t end = phase == 0 ? order.size() / 2 : order.size();
+    for (size_t i = begin; i < end; ++i) {
+      Require(tree.Delete(order[i]), "Deep deletion failed");
+      remaining.erase(order[i]);
+      Require(!tree.Lookup(order[i]), "Deleted deep key found");
+      if (i % 251 == 0 || i + 1 == end) {
+        CheckTree(db, remaining.size());
+        if (!remaining.empty()) {
+          Require(tree.Lookup(*remaining.begin()).has_value(), "Minimum remaining key lost");
+          Require(tree.Lookup(*remaining.rbegin()).has_value(), "Maximum remaining key lost");
+        }
+      }
+    }
+    // Compare every remaining key against the reference set at the phase boundary.
+    for (auto key : remaining) Require(tree.Lookup(key).has_value(), "Remaining mapping lost");
+    db.Close();
+  }
+  Database db(path, Database::Mode::Open, {}, 1);
+  CheckTree(db, 0);
+}
+
+void TestMixedMutations(const std::filesystem::path& path) {
+  std::set<Key> expected;
+  RecordID record;
+  std::mt19937 random(2468);
+  for (int phase = 0; phase < 2; ++phase) {
+    Database db(path, phase == 0 ? Database::Mode::Create : Database::Mode::Open, {}, 1);
+    BPlusTree tree(db);
+    if (phase == 0) record = db.InsertRecord({std::byte{7}});
+    for (size_t i = 0; i < 6000; ++i) {
+      const Key key = random() % 2000;
+      if (random() % 2) {
+        const bool inserted = expected.insert(key).second;
+        Require(tree.Insert(key, record) == inserted, "Mixed insert disagreed with reference");
+      } else {
+        const bool removed = expected.erase(key) != 0;
+        Require(tree.Delete(key) == removed, "Mixed delete disagreed with reference");
+      }
+      if (i % 200 == 0) CheckTree(db, expected.size());
+    }
+    CheckTree(db, expected.size());
+    for (Key key = 0; key < 2000; ++key) {
+      auto found = tree.Lookup(key);
+      Require(found.has_value() == (expected.count(key) != 0), "Mixed lookup disagreed with reference");
+      if (found) Require(Same(*found, record), "Mixed mutation changed record mapping");
+    }
+    db.Close();
+  }
+}
+
+void TestDeleteFailure(const std::filesystem::path& path, int fail_on) {
+  int remaining = 0;
+  size_t calls = 0;
+  Database db(path, Database::Mode::Create, [&](DiskManager::IOOperation op) {
+    ++calls;
+    if (op == DiskManager::IOOperation::Write && remaining > 0 && --remaining == 0)
+      throw std::runtime_error("Injected deletion write");
+  }, 1);
+  BPlusTree tree(db);
+  auto record = db.InsertRecord({std::byte{1}});
+  for (Key key = 0; key < 292; ++key) tree.Insert(key, record);
+  db.Checkpoint();
+  remaining = fail_on;
+  Reject([&] { tree.Delete(0); });
+  const auto stopped = calls;
+  Reject([&] { tree.Lookup(1); });
+  Reject([&] { db.Close(); });
+  db.Close();
+  Require(calls == stopped, "Deletion failure retried writes");
+}
+
 void TestCorruption(const std::filesystem::path& path) {
   Database db(path, Database::Mode::Create, {}, 1);
   auto record = db.InsertRecord({std::byte{1}});
@@ -209,6 +364,14 @@ int main() {
     Directory directory;
     TestSmall(directory.path / "small");
     TestDeep(directory.path / "deep");
+    TestDeepDeletion(directory.path / "deep");
+    TestMixedMutations(directory.path / "mixed");
+    TestLeafDeletion(directory.path / "borrow-right", false, 400);
+    TestLeafDeletion(directory.path / "borrow-left", true, 400);
+    TestLeafDeletion(directory.path / "merge-right", false, 292);
+    TestLeafDeletion(directory.path / "merge-left", true, 292);
+    TestDeleteFailure(directory.path / "delete-failure-first", 1);
+    TestDeleteFailure(directory.path / "delete-failure-later", 2);
     TestCorruption(directory.path / "corrupt");
     TestSplitFailure(directory.path / "failure-first", 1);
     TestSplitFailure(directory.path / "failure-leaf", 3);
