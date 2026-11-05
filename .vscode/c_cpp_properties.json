@@ -1,0 +1,11 @@
+{
+  "configurations": [
+    {
+      "name": "CMake",
+      "compileCommands": "${workspaceFolder}/build/compile_commands.json",
+      "cppStandard": "c++17",
+      "includePath": ["${workspaceFolder}/src"]
+    }
+  ],
+  "version": 4
+}

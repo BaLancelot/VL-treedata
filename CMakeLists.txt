@@ -4,6 +4,8 @@ project(VLTreeData LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# Let editor language servers use the same flags and include paths as the build.
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 add_library(vl_storage
     src/db/database.cc
