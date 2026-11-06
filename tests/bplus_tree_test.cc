@@ -132,6 +132,11 @@ void TestDeep(const std::filesystem::path& path) {
     for (int i = 0; i < 16; ++i) records.push_back(db.InsertRecord({static_cast<std::byte>(i)}));
     for (auto key : keys) Require(tree.Insert(key * 2, records[key % records.size()]), "Shuffled insert failed");
     Require(CheckTree(db, count) >= 3, "Internal/root split not exercised");
+    const auto scan = tree.Scan(0, count * 2, count);
+    Require(scan.size() == count, "Deep scan missed entries");
+    for (size_t i = 0; i < count; ++i)
+      Require(scan[i].key == i * 2 && Same(scan[i].record, records[i % records.size()]),
+              "Deep scan lost ordering or mapping across internal parents");
     for (auto key : keys) {
       auto found = tree.Lookup(key * 2);
       Require(found && Same(*found, records[key % records.size()]), "Shuffled mapping lost");
@@ -307,6 +312,125 @@ void TestDeleteFailure(const std::filesystem::path& path, int fail_on) {
   Require(calls == stopped, "Deletion failure retried writes");
 }
 
+void TestScan(const std::filesystem::path& path) {
+  std::set<Key> expected;
+  RecordID even, odd;
+  auto check = [&](BPlusTree& tree, Key lower, Key upper, size_t limit) {
+    auto entries = tree.Scan(lower, upper, limit);
+    size_t position = 0;
+    for (auto it = expected.lower_bound(lower);
+         it != expected.end() && *it < upper && position < limit; ++it, ++position) {
+      Require(position < entries.size() && entries[position].key == *it,
+              "Scan keys differ from reference");
+      Require(Same(entries[position].record, (*it / 2) % 2 ? odd : even),
+              "Scan returned wrong record");
+    }
+    Require(entries.size() == position, "Scan returned extra entries");
+  };
+  {
+    Database db(path, Database::Mode::Create, {}, 1);
+    BPlusTree tree(db);
+    Require(tree.Scan(0, 10, 10).empty(), "Empty tree scan returned data");
+    even = db.InsertRecord({std::byte{1}});
+    odd = db.InsertRecord({std::byte{2}});
+    for (Key i = 0; i < 1500; ++i) {
+      tree.Insert(i * 2, i % 2 ? odd : even);
+      expected.insert(i * 2);
+    }
+    tree.Insert(UINT64_MAX, odd);
+    expected.insert(UINT64_MAX);
+    check(tree, 0, UINT64_MAX, SIZE_MAX);
+    check(tree, 111, 1791, 400); // Missing boundaries, several leaves, limited.
+    check(tree, 292, 584, SIZE_MAX); // Exact boundaries.
+    check(tree, 0, 100, 1);
+    check(tree, 1, 2, 20);
+    check(tree, 3001, UINT64_MAX, 20);
+    check(tree, UINT64_MAX - 1, UINT64_MAX, 20);
+    Require(tree.Scan(1, 1, 20).empty() && tree.Scan(20, 1, 20).empty() &&
+                tree.Scan(0, UINT64_MAX, 0).empty(), "Empty request returned data");
+    auto detached = tree.Scan(0, 1, 1);
+    detached[0].key = 99;
+    Require(tree.Scan(0, 1, 1)[0].key == 0, "Scan exposed mutable tree storage");
+    // Force merges, then reinsert into the merged tree.
+    for (Key i = 0; i < 1100; ++i) {
+      tree.Delete(i * 2);
+      expected.erase(i * 2);
+    }
+    for (Key i = 0; i < 500; ++i) {
+      tree.Insert(i * 2, i % 2 ? odd : even);
+      expected.insert(i * 2);
+    }
+    check(tree, 0, UINT64_MAX, SIZE_MAX);
+    db.Close();
+    Reject([&] { tree.Scan(0, 1, 1); });
+    Reject([&] { tree.Scan(0, 0, 0); });
+  }
+  size_t reads = 0;
+  Database db(path, Database::Mode::Open, [&](DiskManager::IOOperation op) {
+    if (op == DiskManager::IOOperation::Read) ++reads;
+  }, 1);
+  BPlusTree tree(db);
+  reads = 0;
+  check(tree, 0, UINT64_MAX, 1);
+  Require(reads == 2, "Limited scan read past starting leaf");
+  reads = 0;
+  check(tree, 0, UINT64_MAX, SIZE_MAX);
+  Require(reads < 15, "Scan repeated root lookups rather than following leaves");
+  check(tree, 991, 2401, SIZE_MAX);
+
+  auto page = db.ReadPage(db.GetRootPageID());
+  const auto first_id = BPlusInternalPage(page).GetFirstChildPageID();
+  auto first = db.ReadPage(first_id);
+  const auto next_id = BPlusLeafPage(first).GetNextLeafPageID();
+  auto next = db.ReadPage(next_id);
+  auto bad = first;
+  BPlusLeafPage(bad).SetNextLeafPageID(first_id);
+  db.WritePage(bad);
+  check(tree, 0, 1, 1); // Limit reached before the broken link: do not follow it.
+  Reject([&] { tree.Scan(0, UINT64_MAX, SIZE_MAX); });
+  db.WritePage(first);
+  bad = next;
+  BPlusLeafPage(bad).SetPreviousLeafPageID(INVALID_PAGE_ID);
+  db.WritePage(bad);
+  Reject([&] { tree.Scan(0, UINT64_MAX, SIZE_MAX); });
+  db.WritePage(next);
+  bad = next;
+  BPlusLeafPage(bad).SetEntryCount(UINT16_MAX);
+  db.WritePage(bad);
+  Reject([&] { tree.Scan(0, UINT64_MAX, SIZE_MAX); });
+  db.WritePage(next);
+  bad = next;
+  BPlusLeafPage(bad).SetEntryKey(0, 0); // Sorted locally but overlaps previous leaf.
+  db.WritePage(bad);
+  Reject([&] { tree.Scan(0, UINT64_MAX, SIZE_MAX); });
+  db.WritePage(next);
+  check(tree, 0, UINT64_MAX, SIZE_MAX);
+}
+
+void TestScanFailure(const std::filesystem::path& path) {
+  {
+    Database db(path, Database::Mode::Create);
+    BPlusTree tree(db);
+    auto record = db.InsertRecord({std::byte{1}});
+    for (Key i = 0; i < 400; ++i) tree.Insert(i, record);
+    db.Close();
+  }
+  int remaining = 0;
+  size_t calls = 0;
+  Database db(path, Database::Mode::Open, [&](DiskManager::IOOperation op) {
+    ++calls;
+    if (op == DiskManager::IOOperation::Read && remaining > 0 && --remaining == 0)
+      throw std::runtime_error("Injected scan read");
+  }, 1);
+  BPlusTree tree(db);
+  remaining = 3; // Root, starting leaf, then fail reading its sibling.
+  Reject([&] { tree.Scan(0, 400, 400); });
+  const auto stopped = calls;
+  Reject([&] { tree.Scan(0, 0, 0); });
+  Reject([&] { db.Close(); });
+  Require(calls == stopped, "Failed scan retried I/O");
+}
+
 void TestCorruption(const std::filesystem::path& path) {
   Database db(path, Database::Mode::Create, {}, 1);
   auto record = db.InsertRecord({std::byte{1}});
@@ -363,6 +487,8 @@ int main() {
   try {
     Directory directory;
     TestSmall(directory.path / "small");
+    TestScan(directory.path / "scan");
+    TestScanFailure(directory.path / "scan-failure");
     TestDeep(directory.path / "deep");
     TestDeepDeletion(directory.path / "deep");
     TestMixedMutations(directory.path / "mixed");

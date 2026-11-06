@@ -15,6 +15,9 @@ class BPlusTree {
  public:
   explicit BPlusTree(Database& database) : db_(database) {}
   std::optional<RecordID> Lookup(Key key);
+  // Sorted detached entries in [lower, upper), at most limit results.
+  // Empty/reversed intervals and limit == 0 return an empty vector.
+  std::vector<LeafEntry> Scan(Key lower, Key upper, size_t limit);
   // Returns false for a duplicate without replacing the original mapping.
   // New mappings must reference a live record. Caller owns record lifetime.
   bool Insert(Key key, RecordID record);
@@ -23,6 +26,7 @@ class BPlusTree {
 
  private:
   struct Split { Key separator; PageID right; };
+  std::optional<Page> FindLeaf(Key key);
   Page ReadNode(PageID id, PageID parent);
   std::optional<Split> InsertNode(PageID id, PageID parent, Key key, RecordID record);
   std::optional<Key> DeleteNode(PageID id, PageID parent, Key key);

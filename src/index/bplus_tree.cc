@@ -10,6 +10,14 @@ namespace {
 void Require(bool ok, const char* message) {
   if (!ok) throw std::runtime_error(message);
 }
+void ValidateLeaf(Page& page) {
+  Require(page.GetPageType() == PageType::BPLUS_LEAF, "Not a leaf page");
+  BPlusLeafPage leaf(page);
+  const auto count = leaf.GetEntryCount();
+  Require(count > 0 && count <= BPlusLeafPage::MAX_ENTRIES, "Invalid leaf count");
+  for (uint16_t i = 1; i < count; ++i)
+    Require(leaf.GetEntryKey(i - 1) < leaf.GetEntryKey(i), "Unsorted leaf keys");
+}
 void WriteLeaf(Page& page, PageID parent, PageID previous, PageID next,
                const std::vector<LeafEntry>& entries, size_t begin, size_t end) {
   Require(end - begin <= BPlusLeafPage::MAX_ENTRIES, "Leaf overflow");
@@ -42,10 +50,7 @@ Page BPlusTree::ReadNode(PageID id, PageID parent) {
   if (page.GetPageType() == PageType::BPLUS_LEAF) {
     BPlusLeafPage leaf(page);
     Require(leaf.GetParentPageID() == parent, "Invalid leaf parent");
-    auto count = leaf.GetEntryCount();
-    Require(count > 0 && count <= BPlusLeafPage::MAX_ENTRIES, "Invalid leaf count");
-    for (uint16_t i = 1; i < count; ++i)
-      Require(leaf.GetEntryKey(i - 1) < leaf.GetEntryKey(i), "Unsorted leaf keys");
+    ValidateLeaf(page);
   } else {
     Require(page.GetPageType() == PageType::BPLUS_INTERNAL, "Not a B+ tree node");
     BPlusInternalPage node(page);
@@ -58,25 +63,14 @@ Page BPlusTree::ReadNode(PageID id, PageID parent) {
   return page;
 }
 
-std::optional<RecordID> BPlusTree::Lookup(Key key) {
+std::optional<Page> BPlusTree::FindLeaf(Key key) {
   auto id = db_.GetRootPageID();
   PageID parent = INVALID_PAGE_ID;
   std::set<PageID> visited;
   while (id != INVALID_PAGE_ID) {
     Require(visited.insert(id).second, "Cyclic B+ tree path");
     auto page = ReadNode(id, parent);
-    if (page.GetPageType() == PageType::BPLUS_LEAF) {
-      BPlusLeafPage leaf(page);
-      size_t low = 0, high = leaf.GetEntryCount();
-      while (low < high) {
-        auto middle = low + (high - low) / 2;
-        if (leaf.GetEntryKey(static_cast<uint16_t>(middle)) < key) low = middle + 1;
-        else high = middle;
-      }
-      if (low < leaf.GetEntryCount() && leaf.GetEntryKey(static_cast<uint16_t>(low)) == key)
-        return leaf.GetEntryRecordID(static_cast<uint16_t>(low));
-      return std::nullopt;
-    }
+    if (page.GetPageType() == PageType::BPLUS_LEAF) return page;
     BPlusInternalPage node(page);
     size_t low = 0, high = node.GetKeyCount();
     // Separators are minima of the right subtree: equality descends right.
@@ -91,6 +85,60 @@ std::optional<RecordID> BPlusTree::Lookup(Key key) {
     Require(id != INVALID_PAGE_ID, "Missing internal child");
   }
   return std::nullopt;
+}
+
+namespace {
+size_t LeafLowerBound(BPlusLeafPage& leaf, Key key) {
+  size_t low = 0, high = leaf.GetEntryCount();
+  while (low < high) {
+    const auto middle = low + (high - low) / 2;
+    if (leaf.GetEntryKey(static_cast<uint16_t>(middle)) < key) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+} // namespace
+
+std::optional<RecordID> BPlusTree::Lookup(Key key) {
+  auto page = FindLeaf(key);
+  if (!page) return std::nullopt;
+  BPlusLeafPage leaf(*page);
+  const auto position = LeafLowerBound(leaf, key);
+  if (position < leaf.GetEntryCount() && leaf.GetEntryKey(static_cast<uint16_t>(position)) == key)
+    return leaf.GetEntryRecordID(static_cast<uint16_t>(position));
+  return std::nullopt;
+}
+
+std::vector<LeafEntry> BPlusTree::Scan(Key lower, Key upper, size_t limit) {
+  db_.RequireOpen(); // Even an empty request must reject closed/failed databases.
+  std::vector<LeafEntry> results;
+  if (lower >= upper || limit == 0) return results;
+  auto page = FindLeaf(lower);
+  if (!page) return results;
+  std::set<PageID> visited{page->GetPageID()};
+  BPlusLeafPage first(*page);
+  size_t position = LeafLowerBound(first, lower);
+  while (true) {
+    BPlusLeafPage leaf(*page);
+    for (; position < leaf.GetEntryCount(); ++position) {
+      auto entry = leaf.GetEntry(static_cast<uint16_t>(position));
+      if (entry.key >= upper) return results;
+      results.push_back(entry);
+      if (results.size() == limit) return results;
+    }
+    const auto next = leaf.GetNextLeafPageID();
+    if (next == INVALID_PAGE_ID) return results;
+    Require(visited.insert(next).second, "Cyclic leaf chain");
+    const auto previous = page->GetPageID();
+    const auto last_key = leaf.GetEntryKey(leaf.GetEntryCount() - 1);
+    auto neighbor = db_.ReadPage(next);
+    ValidateLeaf(neighbor); // A sibling may have a different parent.
+    BPlusLeafPage next_leaf(neighbor);
+    Require(next_leaf.GetPreviousLeafPageID() == previous, "Broken previous leaf link");
+    Require(last_key < next_leaf.GetEntryKey(0), "Leaf chain is not ordered");
+    page = neighbor;
+    position = 0;
+  }
 }
 
 void BPlusTree::SetParent(PageID id, PageID parent) {

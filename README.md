@@ -2,7 +2,7 @@
 
 A C++17 page-based database in development. The database lifecycle supports
 creating a file, persisting pages and metadata, and reopening after a clean
-shutdown. A B+ tree supports unique-key lookup, insertion, and deletion.
+shutdown. A B+ tree supports unique-key lookup, insertion, deletion, and range scans.
 Serialization and the CLI are not yet implemented.
 
 ## Build and test
@@ -156,6 +156,23 @@ repair both sibling links. Merged-away pages return to the page allocator. A
 root with one child collapses to that child; deleting the last key clears the
 root and frees the final leaf. An empty tree can be reopened and populated again.
 
+`tree.Scan(lower, upper, limit)` returns a `std::vector<LeafEntry>` containing
+sorted `(key, RecordID)` values for `lower <= key < upper`, with at most `limit`
+entries. For example, `tree.Scan(100, 200, 20)` returns up to 20 entries with keys
+100 through 199. Missing bounds are allowed; empty or reversed ranges and a zero
+limit return an empty vector. Closed or failed databases still reject the call.
+The upper bound is exclusive: this signature cannot include UINT64_MAX; use
+`Lookup(UINT64_MAX)` for that key.
+
+Scan descends to the starting leaf once, binary-searches its first matching key,
+then follows leaf links. It stops at the bound or limit without fetching another
+leaf unnecessarily. Results are detached copies, not live cursors or record bytes;
+use `db.ReadRecord(entry.record)` to read a result's record. Memory grows with the
+returned results and visited leaf IDs; use a reasonable limit for large ranges.
+Scans reject visited cycles, broken backward links, invalid leaf layouts, and
+out-of-order leaf boundaries, but do not validate the entire index. An I/O failure
+throws without returning partial results and leaves Database terminally failed.
+
 The tree uses Database's buffered page API and works with a one-frame pool;
 operations hold detached page copies, not long-lived pins. Node type, count,
 key ordering, parent references, and cycles along lookup paths are checked.
@@ -163,7 +180,7 @@ This is not a full corruption checker. If an insertion or deletion fails after m
 begins, Database rejects further work and closes without another checkpoint.
 Already-written pages are not rolled back; a partial split or merge can damage the file.
 
-Range scans and automatic record/index lifetime coordination are not implemented.
+Automatic record/index lifetime coordination is not implemented.
 Do not delete/reuse a record while any key still references it, alter
 tree pages through raw page APIs, or replace the root while using the index.
 Lookup returns the stored RecordID; it does not revalidate the record's lifetime.
