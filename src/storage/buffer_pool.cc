@@ -32,6 +32,7 @@ Page* BufferPool::FetchPage(PageID page_id) {
     if (page->pin_count_ == UINT16_MAX) {
       throw std::runtime_error("Page pin count exhausted.");
     }
+    ++stats_.hits;
     ++page->pin_count_;
     lru_.Pin(resident->second);
     return page;
@@ -49,12 +50,14 @@ Page* BufferPool::FetchPage(PageID page_id) {
   page_pool_.emplace(page_id, frame);
   if (free) free_frames_.pop_front();
   else {
+    ++stats_.evictions;
     page_pool_.erase(victim.GetPageID());
     lru_.Pin(frame);
   }
   victim = incoming;
   victim.pin_count_ = 1;
   victim.is_dirty_ = false;
+  ++stats_.misses;
   return &victim;
 }
 
@@ -97,6 +100,7 @@ Page* BufferPool::NewPage(PageID* page_id) {
   page_pool_.insert(std::move(node));
   if (free) free_frames_.pop_front();
   else {
+    ++stats_.evictions;
     page_pool_.erase(victim.GetPageID());
     lru_.Pin(frame);
   }

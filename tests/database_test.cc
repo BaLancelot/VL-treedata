@@ -215,6 +215,37 @@ void TestCacheIntegration(const std::filesystem::path& path) {
   }
 }
 
+void TestStatistics(const std::filesystem::path& path) {
+  Database db(path, Database::Mode::Create, {}, 1);
+  db.ResetStats();
+  auto first = db.AllocatePage();
+  auto stats = db.GetStats();
+  Require(stats.disk.page_writes == 1 && stats.buffer.hits == 0 && stats.buffer.misses == 0,
+          "Allocation counted as a fetch");
+  db.ReadPage(first.GetPageID());
+  db.WritePage(first);
+  auto second = db.AllocatePage(); // Flush dirty first, write zero second.
+  stats = db.GetStats();
+  Require(stats.buffer.hits == 2 && stats.buffer.misses == 0 && stats.buffer.evictions == 1 &&
+              stats.disk.page_writes == 3, "Allocation/eviction counters wrong");
+  db.ReadPage(first.GetPageID()); // Miss, dirty second eviction.
+  stats = db.GetStats();
+  Require(stats.buffer.misses == 1 && stats.buffer.evictions == 2 && stats.disk.page_reads == 1 &&
+              stats.disk.page_writes == 4, "Read miss counters wrong");
+  db.ResetStats();
+  Reject([&] { db.ReadPage(0); }, "Reserved page accepted");
+  db.ReadPage(first.GetPageID()); // Reset must preserve residency.
+  stats = db.GetStats();
+  Require(stats.buffer.hits == 1 && stats.buffer.misses == 0 && stats.disk.page_reads == 0 &&
+              stats.disk.page_writes == 0 && stats.buffer.evictions == 0, "Reset changed cache or retained counters");
+  db.Checkpoint();
+  stats = db.GetStats();
+  Require(stats.disk.page_writes == 1 && stats.disk.flushes == 3, "Metadata I/O missing from counters");
+  db.Close();
+  Reject([&] { db.GetStats(); }, "Stats accepted after close");
+  Reject([&] { db.ResetStats(); }, "Reset accepted after close");
+}
+
 void CorruptByte(const std::filesystem::path& path, size_t offset, char value) {
   std::fstream stream(path, std::ios::in | std::ios::out | std::ios::binary);
   stream.seekp(offset);
@@ -271,6 +302,7 @@ int main() {
   try {
     TemporaryDirectory directory;
     TestLifecycle(directory.path / "lifecycle.db");
+    TestStatistics(directory.path / "statistics.db");
     TestCacheIntegration(directory.path / "cache.db");
     Reject([&] { Database db(directory.path / "bad-pool", Database::Mode::Create, {}, 0); },
            "Zero frame pool accepted");

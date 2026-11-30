@@ -2,6 +2,7 @@
 #define DISK_MANAGER_H_
 
 #include "page.h"
+#include "storage_stats.h"
 
 #include <fstream>
 #include <filesystem>
@@ -134,7 +135,11 @@ class DiskManager {
   // Flush the C++ stream and report errors (not an fsync durability guarantee).
   void Flush();
 
+  DiskStats GetStats() const noexcept { return stats_; }
+  void ResetStats() noexcept { stats_ = {}; }
+
  private:
+  DiskStats stats_;
   void BeforeIO(IOOperation operation);
   bool failed_ = false;
   IOHook io_hook_;

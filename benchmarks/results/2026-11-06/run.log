@@ -1,0 +1,16 @@
+/private/tmp/vl-bench-release/database_bench --records 10000 --pool 16 --order sequential --seed 42 --repeats 3
+compiler=Apple LLVM 17.0.0 (clang-1700.0.13.5); build=Release; page_bytes=4096; hardware_threads=single; OS cache is not cleared
+/private/tmp/vl-bench-release/database_bench --records 10000 --pool 16 --order shuffled --seed 42 --repeats 3
+compiler=Apple LLVM 17.0.0 (clang-1700.0.13.5); build=Release; page_bytes=4096; hardware_threads=single; OS cache is not cleared
+/private/tmp/vl-bench-release/database_bench --records 10000 --pool 256 --order sequential --seed 42 --repeats 3
+compiler=Apple LLVM 17.0.0 (clang-1700.0.13.5); build=Release; page_bytes=4096; hardware_threads=single; OS cache is not cleared
+/private/tmp/vl-bench-release/database_bench --records 10000 --pool 256 --order shuffled --seed 42 --repeats 3
+compiler=Apple LLVM 17.0.0 (clang-1700.0.13.5); build=Release; page_bytes=4096; hardware_threads=single; OS cache is not cleared
+/private/tmp/vl-bench-release/database_bench --records 100000 --pool 16 --order sequential --seed 42 --repeats 3
+compiler=Apple LLVM 17.0.0 (clang-1700.0.13.5); build=Release; page_bytes=4096; hardware_threads=single; OS cache is not cleared
+/private/tmp/vl-bench-release/database_bench --records 100000 --pool 16 --order shuffled --seed 42 --repeats 3
+compiler=Apple LLVM 17.0.0 (clang-1700.0.13.5); build=Release; page_bytes=4096; hardware_threads=single; OS cache is not cleared
+/private/tmp/vl-bench-release/database_bench --records 100000 --pool 256 --order sequential --seed 42 --repeats 3
+compiler=Apple LLVM 17.0.0 (clang-1700.0.13.5); build=Release; page_bytes=4096; hardware_threads=single; OS cache is not cleared
+/private/tmp/vl-bench-release/database_bench --records 100000 --pool 256 --order shuffled --seed 42 --repeats 3
+compiler=Apple LLVM 17.0.0 (clang-1700.0.13.5); build=Release; page_bytes=4096; hardware_threads=single; OS cache is not cleared

@@ -371,3 +371,14 @@ void Database::UpdateRecord(RecordID id, const std::vector<std::byte>& bytes) {
   records.Update(id.slot, bytes); // Work on a detached copy; rejection changes nothing.
   SaveRecordPage(page);
 }
+
+StorageStats Database::GetStats() const {
+  RequireOpen();
+  return {disk_->GetStats(), pool_->GetStats()};
+}
+
+void Database::ResetStats() {
+  RequireOpen();
+  disk_->ResetStats();
+  pool_->ResetStats();
+}

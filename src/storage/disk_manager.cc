@@ -57,6 +57,7 @@ void DiskManager::WritePage(const Page& page) {
     failed_ = true;
     throw std::runtime_error("Failed to write to database file.");
   }
+  ++stats_.page_writes;
 }
 
 Page DiskManager::ReadPage(PageID page_id) {
@@ -97,6 +98,7 @@ Page DiskManager::ReadPage(PageID page_id) {
     throw std::runtime_error("I/O error while reading database file.");
   }
 
+  ++stats_.page_reads;
   return read_res;
 }
 
@@ -151,6 +153,7 @@ void DiskManager::Flush() {
     failed_ = true;
     throw std::runtime_error("Failed to flush database file.");
   }
+  ++stats_.flushes;
 }
 
 void DiskManager::RequireHealthy() const {

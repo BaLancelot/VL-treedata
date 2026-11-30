@@ -3,7 +3,7 @@
 A C++17 page-based database in development. The database lifecycle supports
 creating a file, persisting pages and metadata, and reopening after a clean
 shutdown. A B+ tree supports unique-key lookup, insertion, deletion, and range scans.
-Serialization and the CLI are not yet implemented.
+A string key/value API and command-line interface provide an interactive demo.
 
 ## Build and test
 
@@ -15,6 +15,75 @@ ctest --test-dir build --output-on-failure
 
 The current temporary-file fixtures and exclusive database creation use POSIX
 APIs, supported on macOS and Linux.
+
+## Command-line demo
+
+```sh
+./build/vl_tree create demo.db
+```
+
+Enter commands (names are lowercase):
+
+```text
+insert 100 "hello world"
+insert 200 "another value"
+get 100
+update 100 "hello"
+scan 0 300 20
+delete 200
+checkpoint
+quit
+```
+
+Reopen with `./build/vl_tree open demo.db`. `create` refuses to overwrite an
+existing file. Both `quit` and EOF explicitly close and checkpoint the database.
+Commands also work through stdin redirection, without prompts. `help` lists
+commands. Invalid commands report an error and allow subsequent commands;
+a terminal storage failure ends the session. Any command error makes the
+process exit nonzero, even if later commands succeed. Earlier successful
+changes are still saved on a normal exit; a script is not a transaction.
+
+Keys are unsigned decimal 64-bit integers. Values must be double-quoted;
+backslash escapes the next literal character, so `\\` represents a backslash
+and `\"` represents a quote. C-style escape sequences are not interpreted.
+Empty strings are valid. CLI values occupy one input line. `insert` reports
+`EXISTS` without replacing a duplicate; `get`, `update`, and `delete` report
+`NOT FOUND` for missing keys. Successful mutations report `OK`.
+`scan LOWER UPPER LIMIT` returns sorted keys and quoted values in `[LOWER, UPPER)`;
+the CLI caps LIMIT at 10,000. Use `get 18446744073709551615` for the maximum key,
+which cannot be included by the exclusive scan upper bound.
+
+## String key/value API
+
+`KeyValueStore` in `src/db/key_value_store.h` owns its Database and index. It
+provides `Insert`, `Get`, `Update`, `Delete`, `Scan`, `Checkpoint`, and `Close`.
+Each inserted key owns a distinct record. Duplicate checks happen before record
+allocation, and deletion removes the mapping before freeing its record. This
+prevents dangling references during normal use. Use this API exclusively for
+its files: mixing raw record/index edits or shared RecordIDs violates ownership.
+Existing databases containing arbitrary byte records are not automatically
+converted to string records.
+
+String records contain a version byte (1), a four-byte little-endian byte length,
+and the exact string bytes. Serialization supports empty strings and embedded
+NUL bytes, validates version and exact length, and permits up to 4080 payload
+bytes within the existing 4085-byte record limit. This does not change the
+underlying database format version or the native-endian index/record layouts.
+
+Updates preserve the RecordID and require enough space on the original record
+page. An update that cannot grow in place is rejected without changing the old
+value. Coordinated insert/delete operations are not atomic transactions: a
+failure after mutation begins disables further work and checkpointing, but
+already-written pages cannot be rolled back. Clean shutdown persistence works;
+WAL, crash recovery, durable commits, and concurrency remain future work.
+
+## Performance measurements
+
+A standalone `database_bench` executable measures verified record/index workloads
+and reports throughput, p50/p95/p99 latency, cache/I/O counters, file size, and
+separate checkpoint costs. Use a Release build; test-suite runtimes are not
+benchmarks. See [benchmark instructions](benchmarks/README.md) for commands,
+counter definitions, workload details, and persistence limitations.
 
 ## Database lifecycle
 
@@ -64,7 +133,7 @@ its default best-effort destructor flush.
 Only one owner may access a file at a time; concurrent opens are unsupported
 and are not locked out.
 
-`SetRootPageID` saves the tree root for the future index implementation.
+`SetRootPageID` saves the tree root used by the index.
 `SetRecordFreeSpace` and `GetFitPageID` maintain the record-page free-space
 directory. Record APIs update it automatically; raw page callers must update
 it after editing record pages.
@@ -180,7 +249,8 @@ This is not a full corruption checker. If an insertion or deletion fails after m
 begins, Database rejects further work and closes without another checkpoint.
 Already-written pages are not rolled back; a partial split or merge can damage the file.
 
-Automatic record/index lifetime coordination is not implemented.
+The low-level Database/BPlusTree APIs do not coordinate record/index lifetimes.
+Use KeyValueStore for exclusively owned string records.
 Do not delete/reuse a record while any key still references it, alter
 tree pages through raw page APIs, or replace the root while using the index.
 Lookup returns the stored RecordID; it does not revalidate the record's lifetime.

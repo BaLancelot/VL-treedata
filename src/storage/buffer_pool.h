@@ -142,7 +142,11 @@ class BufferPool {
    */
   bool UnpinPage(PageID page_id, bool dirty);
 
+  BufferStats GetStats() const noexcept { return stats_; }
+  void ResetStats() noexcept { stats_ = {}; }
+
  private:
+  BufferStats stats_;
   bool flush_on_destroy_;
   size_t pool_size_;
 

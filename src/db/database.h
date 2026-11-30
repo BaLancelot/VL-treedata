@@ -37,6 +37,9 @@ class Database {
   void SetRecordFreeSpace(PageID id, uint32_t bytes);
   PageID GetFitPageID(size_t bytes) const;
 
+  StorageStats GetStats() const;
+  void ResetStats(); // Counters only; does not clear or warm the cache.
+
   void Checkpoint();
   // Releases the file even when saving fails. After a previous failure, releases
   // without checkpointing and throws. Subsequent Close calls are no-ops.
@@ -45,6 +48,7 @@ class Database {
  private:
   // Multi-page tree mutations must disable saving if an operation fails midway.
   friend class BPlusTree;
+  friend class KeyValueStore;
   void RequireOpen() const;
   void RequireUserPage(PageID id) const;
   Page ReadRecordPage(PageID id);

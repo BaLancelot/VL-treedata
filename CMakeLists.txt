@@ -8,6 +8,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 add_library(vl_storage
+    src/db/key_value_store.cc
+    src/record/serializer.cc
+    src/cli/parser.cc
     src/db/database.cc
     src/storage/disk_manager.cc
     src/storage/buffer_pool.cc
@@ -53,3 +56,18 @@ add_test(NAME database_record_test COMMAND database_record_test)
 add_executable(bplus_tree_test tests/bplus_tree_test.cc)
 target_link_libraries(bplus_tree_test PRIVATE vl_storage)
 add_test(NAME bplus_tree_test COMMAND bplus_tree_test)
+
+add_executable(database_bench benchmarks/database_bench.cc)
+target_link_libraries(database_bench PRIVATE vl_storage)
+target_compile_definitions(database_bench PRIVATE VL_BUILD_TYPE="$<CONFIG>")
+add_test(NAME database_bench_smoke COMMAND database_bench --records 400 --pool 1 --repeats 1)
+add_test(NAME database_bench_invalid COMMAND database_bench --records 0)
+set_tests_properties(database_bench_invalid PROPERTIES WILL_FAIL TRUE)
+
+add_executable(vl_tree main.cc)
+target_link_libraries(vl_tree PRIVATE vl_storage)
+
+add_executable(key_value_store_test tests/key_value_store_test.cc)
+target_link_libraries(key_value_store_test PRIVATE vl_storage)
+add_test(NAME key_value_store_test COMMAND key_value_store_test)
+add_test(NAME cli_test COMMAND ${CMAKE_COMMAND} -DCLI=$<TARGET_FILE:vl_tree> -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_test.cmake)
