@@ -51,7 +51,8 @@ Updates intentionally shrink or preserve size; growing updates may be rejected
 by this engine and would require a separate workload. Scans use the first
 `min(record_count, 1000)` starts in the access order. End-of-keyspace scans can
 return fewer than 64 entries. Scan throughput counts calls, not returned records.
-Index+record mutations are two calls and are not atomic transactions.
+Index+record mutations are two low-level calls. Each entire mutation phase is
+committed by its subsequent checkpoint, not by each measured operation.
 
 Input generation, reopening, validation, counter snapshots, file-size queries,
 percentile sorting, and JSON formatting are outside measured intervals. Timed
@@ -89,6 +90,8 @@ counters and leaves cache contents and dirty flags intact.
   I/O or syscall counts. Byte volume can be derived as page count times 4096.
 - Stream flushes count successful explicit flush calls, not fsync or file-close
   activity. Counter reset does not reset the stream.
+- Counters exclude WAL reads/writes, recovery I/O, and durable sync calls.
+  Measured elapsed times include WAL work performed within each phase.
 
 Writes can occur during mutation through eviction. Checkpoint costs report the
 remaining dirty pages and metadata, not all writes made by that workload.
@@ -98,6 +101,10 @@ bytes reach the file; use the corresponding checkpoint row for saved file size.
 Record pages remain allocated after records are deleted, and metadata overflow
 pages are retained. File size therefore is not the live payload size.
 
-Checkpoint uses stream flushing without fsync, and metadata updates are not
-atomic. These rates must not be described as durable transaction throughput or
-compared directly with a transactional engine configured for durable commits.
+Checkpoint now commits through an undo WAL with database/directory syncs
+(and full file syncing on macOS). Mutation-phase timings include before-image
+logging and WAL syncs on first page overwrites; checkpoint timings include the
+remaining writes and commit syncs. These remain batched operation rates, not
+per-operation durable transaction throughput. KeyValueStore/CLI checkpoint each
+mutation and have a different cost profile. Saved results under results/2026-11-06
+predate WAL and must not be presented as measurements of the current engine.

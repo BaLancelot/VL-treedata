@@ -8,6 +8,7 @@ bool KeyValueStore::Insert(Key key, const std::string& value) {
   auto id = db_.InsertRecord(bytes);
   try {
     if (!tree_.Insert(key, id)) throw std::runtime_error("Unexpected duplicate key");
+    db_.Checkpoint();
   } catch (...) {
     db_.failed_ = true; // Do not checkpoint an incomplete record/index mutation.
     throw;
@@ -25,6 +26,7 @@ bool KeyValueStore::Update(Key key, const std::string& value) {
   auto id = tree_.Lookup(key);
   if (!id) return false;
   db_.UpdateRecord(*id, Serializer::Encode(value));
+  db_.Checkpoint();
   return true;
 }
 
@@ -35,6 +37,7 @@ bool KeyValueStore::Delete(Key key) {
   try {
     if (!tree_.Delete(key)) throw std::runtime_error("Key disappeared during delete");
     db_.DeleteRecord(*id);
+    db_.Checkpoint();
   } catch (...) {
     db_.failed_ = true;
     throw;

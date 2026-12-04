@@ -41,7 +41,8 @@ Commands also work through stdin redirection, without prompts. `help` lists
 commands. Invalid commands report an error and allow subsequent commands;
 a terminal storage failure ends the session. Any command error makes the
 process exit nonzero, even if later commands succeed. Earlier successful
-changes are still saved on a normal exit; a script is not a transaction.
+mutations are checkpointed individually before success is reported; a script is
+not a transaction.
 
 Keys are unsigned decimal 64-bit integers. Values must be double-quoted;
 backslash escapes the next literal character, so `\\` represents a backslash
@@ -72,10 +73,13 @@ underlying database format version or the native-endian index/record layouts.
 
 Updates preserve the RecordID and require enough space on the original record
 page. An update that cannot grow in place is rejected without changing the old
-value. Coordinated insert/delete operations are not atomic transactions: a
-failure after mutation begins disables further work and checkpointing, but
-already-written pages cannot be rolled back. Clean shutdown persistence works;
-WAL, crash recovery, durable commits, and concurrency remain future work.
+value. Each successful Insert, Update, or Delete checkpoints the coordinated
+record/index change before returning true. A crash during an unfinished command
+recovers either the previous command's state or the completed new state; earlier
+acknowledged commands survive. A failure after mutation begins disables further
+work. Close and reopen to recover; there is no in-session rollback API. A commit
+error near WAL removal has an uncertain outcome: reopen and inspect the key.
+Multi-command transactions and concurrent access remain future work.
 
 ## Performance measurements
 
@@ -105,7 +109,8 @@ counter definitions, workload details, and persistence limitations.
 ```
 
 `Create` refuses to overwrite an existing path. `Open` requires an existing,
-valid database. `Checkpoint` flushes cached data before saving metadata;
+valid database. `Open` recovers an unfinished WAL before loading metadata.
+`Checkpoint` flushes cached data before saving metadata and committing the WAL;
 `Close` checkpoints and releases the file. Call `Close` explicitly to receive
 save errors. The destructor attempts a save but cannot report errors.
 
@@ -125,13 +130,18 @@ argument remains the optional I/O hook. Valid capacities are 1 through 65535.
 Page 0 and metadata overflow pages bypass the cache and remain inaccessible
 through user-page operations. Checkpoint writes dirty user pages and flushes
 the stream, then writes overflow metadata and flushes, then writes the header
-and flushes again. The file format remains version 1. Database releases the
+and flushes again, then syncs the database and retires the WAL. Every database
+overwrite is protected by the WAL, including metadata. The file format remains
+version 1. Database releases the
 pool before DiskManager, and its pool never independently flushes on destruction;
 Database controls saving and failure handling. Standalone BufferPool retains
 its default best-effort destructor flush.
 
-Only one owner may access a file at a time; concurrent opens are unsupported
-and are not locked out.
+Only one owner may access a file at a time. Database holds an exclusive,
+nonblocking advisory file lock and rejects a second Database owner. Direct
+DiskManager/BufferPool use defaults to unjournaled, unlocked storage for the
+low-level tests; never use it concurrently with Database. Do not rename, replace,
+hard-link, or copy an active database/WAL pair. Back up after a successful close.
 
 `SetRootPageID` saves the tree root used by the index.
 `SetRecordFreeSpace` and `GetFitPageID` maintain the record-page free-space
@@ -175,8 +185,9 @@ raw edits with record operations must save valid record layouts and keep their
 free-space entries current. Insert rechecks a selected page and corrects an
 overestimated entry, but it does not scan for missing or underestimated entries.
 If publishing a changed record page or directory fails, Database stops further
-work and does not checkpoint potentially inconsistent state. This is not a
-transaction or rollback guarantee.
+work and does not checkpoint potentially inconsistent state. Reopening rolls
+back the entire unfinished checkpoint interval, including earlier uncommitted
+operations. Individual raw record calls do not commit independently.
 
 ## B+ tree lookup, insertion, and deletion
 
@@ -247,14 +258,15 @@ operations hold detached page copies, not long-lived pins. Node type, count,
 key ordering, parent references, and cycles along lookup paths are checked.
 This is not a full corruption checker. If an insertion or deletion fails after mutation
 begins, Database rejects further work and closes without another checkpoint.
-Already-written pages are not rolled back; a partial split or merge can damage the file.
+Reopening restores the last committed checkpoint, undoing partial splits or merges.
 
 The low-level Database/BPlusTree APIs do not coordinate record/index lifetimes.
 Use KeyValueStore for exclusively owned string records.
 Do not delete/reuse a record while any key still references it, alter
 tree pages through raw page APIs, or replace the root while using the index.
 Lookup returns the stored RecordID; it does not revalidate the record's lifetime.
-Changes persist on successful checkpoint or close, without crash recovery.
+Changes commit on successful checkpoint or close; recovery discards unfinished
+checkpoint intervals.
 
 ## Metadata format, version 1
 
@@ -289,10 +301,48 @@ Opening validates the identifier, version, physical file length, chain bounds
 and cycles, payload counts, reusable IDs, record entries, and root reference.
 Old raw page files without this header are not supported.
 
-Checkpoints support clean close/reopen, not crash recovery or transactions.
-They overwrite metadata in place and are not atomic. Stream flushing does not
-provide an fsync guarantee against power loss. Write-ahead logging or another
-recovery mechanism remains future work.
+## Write-ahead logging and recovery
+
+Database uses a physical **undo WAL**, saved beside the canonical database path
+as `<database>.wal`. Before overwriting any existing page for the first time in
+a checkpoint interval, it appends that page's original contents and syncs the
+WAL. New pages need no before-image: the WAL records the original file length,
+so recovery truncates uncommitted allocations. Reused pages are logged normally.
+The WAL header and its directory entry are synced before any database write.
+This covers buffer-pool evictions, records, index nodes, page 0, and metadata
+chains without changing their existing on-disk layouts.
+
+Checkpoint flushes all data and metadata, syncs the database, unlinks the WAL,
+and syncs the parent directory before returning. WAL deletion is the commit
+point. Recovery validates the WAL before writing, restores all before-images,
+truncates to the original length, syncs the database, then removes and syncs the
+WAL directory entry. Recovery can itself be interrupted and safely retried.
+A crash before the WAL is retired rolls back to the preceding checkpoint.
+A crash or error around retirement can leave either complete state, never a
+partially committed checkpoint under the supported filesystem assumptions.
+
+The 44-byte WAL header contains `VLUNDO01` (8 bytes), version and page size
+(4 bytes each), device and inode identity (8 bytes each), original file size
+(8 bytes), and CRC32 (4 bytes). Each 4104-byte record contains a page ID
+(4 bytes), its 4096-byte before-image, and CRC32 (4 bytes). Integers are
+little-endian; checksums cover all preceding bytes of the header or record.
+Identity checks reject a WAL copied from another file. Incomplete final records
+are ignored because their page overwrite was never authorized. A corrupt
+complete record or header fails closed and preserves the files for inspection.
+Never delete a `.wal` to bypass a recovery error.
+
+The implementation uses POSIX `fsync`, plus `F_FULLFSYNC` for database/WAL files
+on macOS, and directory syncing. Durability relies on the local filesystem and
+storage device honoring those operations and on retaining the WAL alongside
+its database. Arbitrary media corruption, external file edits, and unsupported
+network-filesystem behavior are outside the recovery guarantee. A crash during
+initial creation before the constructor returns may leave an incomplete file;
+recovery cannot invent an initial committed database.
+
+Raw Database/BPlusTree users explicitly choose the commit boundary with
+`Checkpoint`/`Close`. Several operations between checkpoints form one recovery
+unit. KeyValueStore and the CLI checkpoint each successful mutation. There is
+no concurrent transaction manager, redo replay, savepoint, or online abort API.
 
 ## Failure handling
 
@@ -303,7 +353,8 @@ failed if a checkpoint throws, because metadata may already have changed.
 `Close()` always releases the file. If the database had already failed, it
 releases without another checkpoint and throws; later `Close()` calls do nothing.
 Destructors never propagate save errors and never retry a failed checkpoint.
-Normal stream teardown may still flush buffered bytes; this policy is not rollback.
+Normal stream teardown may still flush buffered bytes, which remain WAL-protected.
+Rollback occurs on the next Open, before any metadata is read.
 
 Page allocation writes a zero-filled page before committing its allocator ID.
 This preserves allocator bookkeeping if that write reports an error; success
@@ -320,9 +371,13 @@ the existing single-owner rule: another process must not replace the path during
 creation.
 
 An optional DiskManager I/O hook (also accepted by Database) lets tests throw
-before a selected read, write, or flush. The hook must not reenter or mutate the
+before page I/O, WAL appends/syncs/removal, database/directory syncs, or recovery
+writes/truncation. The hook must not reenter or mutate the
 manager. The failure tests cover rejected fetches, allocator preservation,
 eviction errors, destructor errors, checkpoint failures, creation cleanup, and
-a real short read. Injected failures do not simulate every partial-write or
-power-loss outcome. A failed checkpoint may leave an unusable file; reopening
-is not a recovery mechanism and the previous checkpoint is not guaranteed intact.
+a real short read. The WAL tests terminate subprocesses at I/O boundaries for
+splits, merges, reuse, and overflow metadata, compare complete database snapshots,
+and interrupt recovery before retrying it. They also cover partial WAL tails,
+checksum/identity rejection, sync failures, exclusive opens, and acknowledged
+CLI/API mutation durability. These tests simulate process crashes; they do not
+emulate every filesystem or physical power-loss outcome.

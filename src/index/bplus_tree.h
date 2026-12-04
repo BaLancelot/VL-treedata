@@ -10,7 +10,8 @@
 class Database;
 
 // One unique-key index per Database, using its persisted root ID.
-// Database must outlive this non-owning facade. No transactions or crash recovery.
+// Database must outlive this non-owning facade. Commit with Database::Checkpoint;
+// unfinished checkpoint intervals are undone on reopening.
 class BPlusTree {
  public:
   explicit BPlusTree(Database& database) : db_(database) {}

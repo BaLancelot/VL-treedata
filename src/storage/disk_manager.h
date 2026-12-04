@@ -8,6 +8,9 @@
 #include <filesystem>
 #include <vector>
 #include <functional>
+#include <memory>
+
+class WriteAheadLog;
 
  /**
  * DiskManager owns the database file stream and provides fixed-page disk I/O
@@ -42,11 +45,14 @@ class DiskManager {
    * @param file path to the database file.
    * @throws std::runtime_error if the file cannot be opened.
    */
-  enum class IOOperation { Read, Write, Flush };
+  enum class IOOperation { Read, Write, Flush, WalAppend, WalSync, DatabaseSync,
+                           WalRemove, DirectorySync, RecoveryWrite, RecoveryTruncate };
   // Optional pre-I/O hook for deterministic fault injection. A throwing hook
   // has the same terminal effect as a real I/O error.
   using IOHook = std::function<void(IOOperation)>;
-  explicit DiskManager(std::filesystem::path file, IOHook hook = {});
+  explicit DiskManager(std::filesystem::path file, IOHook hook = {}, bool use_wal = false);
+  ~DiskManager();
+  void Commit(); // Flush must precede this durable WAL commit.
   bool HasFailed() const noexcept { return failed_; }
   void RequireHealthy() const;
   Page AllocatePage();  // Initialize bytes before committing allocator state.
@@ -151,6 +157,8 @@ class DiskManager {
 
   std::filesystem::path db_file_path_;
 
+  // Stream destruction must precede releasing the WAL file lock.
+  std::unique_ptr<WriteAheadLog> wal_;
   std::fstream db_file_;
 
   // Safeguard DiskReader functionality to prevent misuse.

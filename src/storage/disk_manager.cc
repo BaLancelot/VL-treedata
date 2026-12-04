@@ -1,10 +1,11 @@
 #include "disk_manager.h"
+#include "write_ahead_log.h"
 
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
 
-DiskManager::DiskManager(std::filesystem::path file, IOHook hook)
+DiskManager::DiskManager(std::filesystem::path file, IOHook hook, bool use_wal)
   : io_hook_(std::move(hook)), db_file_path_(file), db_file_(file,
                                   std::ios::in |
                                   std::ios::out |
@@ -14,6 +15,15 @@ DiskManager::DiskManager(std::filesystem::path file, IOHook hook)
     throw std::runtime_error("Unable to open database file: " + 
         db_file_path_.string());
   }
+  if (use_wal) wal_ = std::make_unique<WriteAheadLog>(file, io_hook_);
+}
+
+DiskManager::~DiskManager() = default;
+
+void DiskManager::Commit() {
+  RequireHealthy();
+  try { if (wal_) wal_->Commit(); }
+  catch (...) { failed_ = true; throw; }
 }
 
 void DiskManager::RestoreMetadataState(const std::vector<PageID>& reusable_page_ids,
@@ -44,6 +54,8 @@ void DiskManager::WritePage(const Page& page) {
   
   // Set position of WRITE pointer
   BeforeIO(IOOperation::Write);
+  try { if (wal_) wal_->BeforeWrite(page.GetPageID()); }
+  catch (...) { failed_ = true; throw; }
   db_file_.seekp(offset);
 
   if (!db_file_) {

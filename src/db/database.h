@@ -9,8 +9,8 @@
 
 // Single-owner, single-threaded page-level database. Call Close() explicitly
 // to observe save errors; destruction makes a best-effort save. Clean shutdown
-// is supported, but checkpoints are not crash-atomic. Do not open the same file
-// concurrently through another Database, DiskManager, or BufferPool.
+// uses a physical undo WAL: Open recovers the last committed checkpoint.
+// Database holds an exclusive advisory file lock. Do not bypass it with raw I/O.
 class Database {
  public:
   enum class Mode { Create, Open };

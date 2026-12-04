@@ -12,6 +12,7 @@ add_library(vl_storage
     src/record/serializer.cc
     src/cli/parser.cc
     src/db/database.cc
+    src/storage/write_ahead_log.cc
     src/storage/disk_manager.cc
     src/storage/buffer_pool.cc
     src/storage/lru_replacer.cc
@@ -71,3 +72,7 @@ add_executable(key_value_store_test tests/key_value_store_test.cc)
 target_link_libraries(key_value_store_test PRIVATE vl_storage)
 add_test(NAME key_value_store_test COMMAND key_value_store_test)
 add_test(NAME cli_test COMMAND ${CMAKE_COMMAND} -DCLI=$<TARGET_FILE:vl_tree> -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_test.cmake)
+
+add_executable(wal_test tests/wal_test.cc)
+target_link_libraries(wal_test PRIVATE vl_storage)
+add_test(NAME wal_test COMMAND wal_test)

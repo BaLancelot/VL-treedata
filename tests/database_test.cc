@@ -147,7 +147,10 @@ void TestCacheIntegration(const std::filesystem::path& path) {
   PageID first_id, second_id;
   {
     Database db(path, Database::Mode::Create,
-                [&](Op op) { operations.push_back(op); }, 1);
+                [&](Op op) {
+                  if (op == Op::Read || op == Op::Write || op == Op::Flush)
+                    operations.push_back(op);
+                }, 1);
     auto first = db.AllocatePage();
     first_id = first.GetPageID();
     Require(first.GetPinCount() == 0 && !first.IsDirty(), "Allocation exposed cache state");

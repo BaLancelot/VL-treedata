@@ -46,23 +46,26 @@ Database::Database(const std::filesystem::path& path, Mode mode, DiskManager::IO
                    size_t pool_size) {
   Check(pool_size >= 1 && pool_size <= UINT16_MAX, "Invalid buffer pool size");
   if (mode == Mode::Create) {
+    Check(!std::filesystem::exists(path.string() + ".wal"), "Existing WAL must be recovered with its database");
     // Exclusive creation must never truncate an existing database.
     int descriptor = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
     Check(descriptor != -1, "Cannot create database: path exists or is inaccessible");
     ::close(descriptor);
     try {
-      disk_ = std::make_unique<DiskManager>(path, std::move(hook));
+      disk_ = std::make_unique<DiskManager>(path, std::move(hook), true);
       disk_->RestoreMetadataState({}, 1);
       pool_ = std::make_unique<BufferPool>(pool_size, *disk_, false);
       Checkpoint();
     } catch (...) {
+      const bool owned_wal = disk_ != nullptr;
       ReleaseStorage();
       std::error_code ignored;
+      if (owned_wal) std::filesystem::remove(path.string() + ".wal", ignored);
       std::filesystem::remove(path, ignored);
       throw;
     }
   } else {
-    disk_ = std::make_unique<DiskManager>(path, std::move(hook));
+    disk_ = std::make_unique<DiskManager>(path, std::move(hook), true);
     LoadMetadata(path);
     pool_ = std::make_unique<BufferPool>(pool_size, *disk_, false);
   }
@@ -203,6 +206,7 @@ void Database::Checkpoint() {
     Put(header, RECORD_COUNT_OFFSET, static_cast<uint32_t>(records.size()));
     disk_->WritePage(header);
     disk_->Flush();
+    disk_->Commit();
   } catch (...) {
     failed_ = true;
     throw;

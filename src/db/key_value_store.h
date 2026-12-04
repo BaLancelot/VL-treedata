@@ -8,7 +8,8 @@
 
 // Owns a database whose index records are exclusively owned string values.
 // Do not mix this API with raw Database/BPlusTree modifications to the same file.
-// Multi-call mutations are not transactions; failures can leave disk changes.
+// Each successful mutation commits via Database::Checkpoint. After a storage
+// failure, close and reopen for WAL recovery; a commit error may have committed.
 class KeyValueStore {
  public:
   KeyValueStore(const std::filesystem::path& path, Database::Mode mode,

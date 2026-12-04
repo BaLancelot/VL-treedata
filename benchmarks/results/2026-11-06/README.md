@@ -1,5 +1,8 @@
 # Local benchmark baseline
 
+Historical pre-WAL measurements. Rerun the benchmark for current performance;
+these results exclude the new WAL and durable commit costs.
+
 Host: macOS-26.5-arm64-arm-64bit-Mach-O (arm64). Seed 42; 3 runs per case.
 Numbers below are medians across runs. Raw per-run percentiles and counters are in samples.jsonl.
 
